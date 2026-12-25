@@ -4,13 +4,9 @@ use super::{Service, Update};
 use std::{collections::BTreeMap, io};
 pub use utterlane_desktop::settings::AudioRoute;
 use utterlane_desktop::{
-    live::{LiveMonitor, StoppedLiveCoverage},
-    recording::{
-        CaptureSource, RunningTake,
-        tracks::{MAX_LABEL, MAX_ROUTES, TrackOutcome},
-    },
+    recording::{CaptureSource, RunningTake, tracks::{MAX_LABEL, MAX_ROUTES}},
     retention::RetentionPolicy,
-    settings::Settings,
+    settings::{LiveJoinMode, Settings},
     transcription::EngineSelection,
 };
 #[cfg(any(test, feature = "workspace-ui"))]
@@ -40,12 +36,6 @@ pub enum CapturePreference {
     },
     Language(Option<String>),
     #[cfg(any(test, feature = "workspace-ui"))]
-    FinalDecode(bool),
-    #[cfg(any(test, feature = "workspace-ui"))]
-    PreNormalizeLiveAudio(bool),
-    #[cfg(any(test, feature = "workspace-ui"))]
-    LiveJoinMode(utterlane_desktop::settings::LiveJoinMode),
-    #[cfg(any(test, feature = "workspace-ui"))]
     ModelIdle(Option<u32>),
     #[cfg(any(test, feature = "workspace-ui"))]
     AutoPaste(bool),
@@ -65,6 +55,8 @@ pub enum CapturePreference {
     CueEnabled(CueKind, bool),
     #[cfg(any(test, feature = "workspace-ui"))]
     CueFile(CueKind, Option<std::path::PathBuf>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    LiveJoinMode(LiveJoinMode),
     /// Retained for standalone clients; requests are redirected to the shared retention settings.
     LectureTranscript(bool),
     LectureAudioTracks(bool),
@@ -78,12 +70,6 @@ pub struct CapturePreferences {
     pub routes: BTreeMap<String, Vec<AudioRoute>>,
     pub devices: RouteDevices,
     pub language: Option<String>,
-    #[cfg(any(test, feature = "workspace-ui"))]
-    pub final_decode: bool,
-    #[cfg(any(test, feature = "workspace-ui"))]
-    pub pre_normalize_live_audio: bool,
-    #[cfg(any(test, feature = "workspace-ui"))]
-    pub live_join_mode: utterlane_desktop::settings::LiveJoinMode,
     #[cfg(any(test, feature = "workspace-ui"))]
     pub model_idle: Option<u32>,
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -102,6 +88,8 @@ pub struct CapturePreferences {
     pub start_cue: (bool, Option<std::path::PathBuf>),
     #[cfg(any(test, feature = "workspace-ui"))]
     pub completion_cue: (bool, Option<std::path::PathBuf>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    pub live_join_mode: LiveJoinMode,
     /// Legacy readbacks mirror the corresponding global setting.
     pub lecture_keep_transcript: bool,
     pub lecture_keep_audio_tracks: bool,
@@ -291,19 +279,18 @@ pub struct TakePreferences {
     pub speaker_labels: bool,
 }
 
-/// Internal Start snapshot. Keep final decoding frozen without changing the public take-preference struct.
+/// Internal Start snapshot. Recognition options are frozen without changing the public take-preference struct.
 #[derive(Clone, Debug)]
 pub(super) struct TakeSnapshot {
     preferences: TakePreferences,
-    pub(super) final_decode: bool,
-    pub(super) pre_normalize_live_audio: bool,
-    pub(super) live_join_mode: utterlane_desktop::settings::LiveJoinMode,
     pub(super) one_speaker: bool,
     /// Meeting labeling policy frozen at Start, even for a take that starts in another mode.
     pub(super) meeting_speaker_labels: bool,
     pub(super) meeting_one_speaker: bool,
     /// Verified speaker model frozen at Start for live mode switches.
     pub(super) speaker_model: Option<std::path::PathBuf>,
+    /// Boundary join policy frozen at Start for this take.
+    pub(super) live_join_mode: LiveJoinMode,
 }
 
 impl std::ops::Deref for TakeSnapshot {
@@ -386,13 +373,11 @@ impl TakeSnapshot {
         let retention = settings.retention_policy();
         let one_speaker = mode == "Meeting" && settings.meeting_one_speaker;
         Ok(Self {
-            final_decode: settings.final_decode,
-            pre_normalize_live_audio: settings.pre_normalize_live_audio,
-            live_join_mode: settings.live_join_mode,
             one_speaker,
             meeting_speaker_labels: settings.meeting_speaker_labels && !settings.meeting_one_speaker,
             meeting_one_speaker: settings.meeting_one_speaker,
             speaker_model: None,
+            live_join_mode: settings.live_join_mode,
             preferences: TakePreferences {
                 mode: mode.into(),
                 routes,
@@ -404,29 +389,6 @@ impl TakeSnapshot {
                 speaker_labels: mode == "Meeting" && settings.meeting_speaker_labels && !one_speaker,
             },
         })
-    }
-
-    /// Recognition uses only route zero. Auxiliary recordings are archived independently and do not invalidate proof for the primary.
-    pub(super) fn may_reuse_live(&self) -> bool {
-        !self.final_decode
-    }
-
-    pub(super) fn live_coverage(
-        &self,
-        root: &std::path::Path,
-        id: &str,
-        monitor: Option<&LiveMonitor>,
-        stopped: &[TrackOutcome],
-    ) -> Option<StoppedLiveCoverage> {
-        let primary = stopped.first()?;
-        if !self.may_reuse_live() || primary.metadata_error.is_some() {
-            return None;
-        }
-        let take = primary.result.as_ref().ok()?;
-        if take.id != primary.journal_id || take.id != id {
-            return None;
-        }
-        StoppedLiveCoverage::from_stop(root, id, self.selection.as_ref()?, monitor?, take.summary?)
     }
 
 }
@@ -467,12 +429,6 @@ impl Service {
             devices: self.route_devices(),
             language: self.settings.recognition_language.clone(),
             #[cfg(any(test, feature = "workspace-ui"))]
-            final_decode: self.settings.final_decode,
-            #[cfg(any(test, feature = "workspace-ui"))]
-            pre_normalize_live_audio: self.settings.pre_normalize_live_audio,
-            #[cfg(any(test, feature = "workspace-ui"))]
-            live_join_mode: self.settings.live_join_mode,
-            #[cfg(any(test, feature = "workspace-ui"))]
             model_idle: self.settings.speech_model_idle(),
             #[cfg(any(test, feature = "workspace-ui"))]
             auto_paste: self.settings.auto_paste,
@@ -490,6 +446,8 @@ impl Service {
             start_cue: (self.settings.start_cue, self.settings.start_cue_file.clone()),
             #[cfg(any(test, feature = "workspace-ui"))]
             completion_cue: (self.settings.completion_cue, self.settings.completion_cue_file.clone()),
+            #[cfg(any(test, feature = "workspace-ui"))]
+            live_join_mode: self.settings.live_join_mode,
             lecture_keep_transcript: self.settings.keep_history,
             lecture_keep_audio_tracks: self.settings.keep_audio,
             meeting_speaker_labels: self.settings.meeting_speaker_labels,
@@ -507,12 +465,6 @@ impl Service {
                 enabled,
             } => toggle(&mut next, &self.route_devices(), &mode, source, enabled)?,
             CapturePreference::Language(code) => next.recognition_language = language_code(code)?,
-            #[cfg(any(test, feature = "workspace-ui"))]
-            CapturePreference::FinalDecode(enabled) => next.final_decode = enabled,
-            #[cfg(any(test, feature = "workspace-ui"))]
-            CapturePreference::PreNormalizeLiveAudio(enabled) => next.pre_normalize_live_audio = enabled,
-            #[cfg(any(test, feature = "workspace-ui"))]
-            CapturePreference::LiveJoinMode(mode) => next.live_join_mode = mode,
             #[cfg(any(test, feature = "workspace-ui"))]
             CapturePreference::ModelIdle(limit) => {
                 if !utterlane_desktop::settings::SPEECH_MODEL_IDLE_CHOICES.contains(&limit) {
@@ -571,6 +523,8 @@ impl Service {
                     }
                 }
             }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            CapturePreference::LiveJoinMode(mode) => next.live_join_mode = mode,
             CapturePreference::LectureTranscript(_) | CapturePreference::LectureAudioTracks(_) => {
                 return Err(invalid("Lecture follows the shared retention settings in Storage & privacy."));
             }
@@ -640,32 +594,6 @@ mod tests {
             &["Desk".into(), "Room".into(), "Twin".into(), "Twin".into()],
             &["Headphones".into(), "Speakers".into()],
         )
-    }
-
-    #[test]
-    fn normalization_choice_is_frozen_at_start() {
-        let mut settings = Settings::default();
-        let first = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
-        settings.pre_normalize_live_audio = true;
-        let second = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
-        assert!(!first.pre_normalize_live_audio);
-        assert!(second.pre_normalize_live_audio);
-    }
-
-    #[test]
-    fn live_join_mode_is_frozen_at_start_and_defaults_to_boundary_safe() {
-        let mut settings = Settings::default();
-        let first = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
-        settings.live_join_mode = utterlane_desktop::settings::LiveJoinMode::MobileTimestamp;
-        let second = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
-        assert_eq!(
-            first.live_join_mode,
-            utterlane_desktop::settings::LiveJoinMode::DesktopBoundarySafe
-        );
-        assert_eq!(
-            second.live_join_mode,
-            utterlane_desktop::settings::LiveJoinMode::MobileTimestamp
-        );
     }
 
     #[test]
@@ -782,7 +710,6 @@ mod tests {
             .unwrap();
         }
         let take = TakeSnapshot::from_settings(&settings, "Lecture", &devices).unwrap();
-        settings.final_decode = true;
         settings.recognition_language = Some("en".into());
         settings.model = None;
         settings.keep_audio = false;
@@ -804,7 +731,6 @@ mod tests {
             "a non-Meeting start must still freeze the future-take Meeting policy for live mode switches"
         );
         let meeting = TakeSnapshot::from_settings(&settings, "Meeting", &devices).unwrap();
-        assert!(!take.final_decode && meeting.final_decode);
         assert!(meeting.selection.is_none() && meeting.speaker_labels);
         assert_eq!(meeting.language.as_deref(), Some("en"));
     }
@@ -846,8 +772,6 @@ mod tests {
             CapturePreference::LectureTranscript(true),
             CapturePreference::LectureAudioTracks(false),
             CapturePreference::MeetingSpeakerLabels(true),
-            CapturePreference::FinalDecode(true),
-            CapturePreference::LiveJoinMode(utterlane_desktop::settings::LiveJoinMode::MobileTimestamp),
             CapturePreference::Route {
                 mode: "Lecture".into(),
                 source: output.clone(),
@@ -874,11 +798,6 @@ mod tests {
             |_| panic!("no clipboard action requested"),
         );
         let saved = Settings::load(root.path()).unwrap();
-        assert!(saved.final_decode);
-        assert_eq!(
-            saved.live_join_mode,
-            utterlane_desktop::settings::LiveJoinMode::MobileTimestamp
-        );
         assert_eq!(selected(&saved, "Lecture"), [output]);
         assert_eq!(selected(&saved, "Meeting"), [AudioRoute::Input(None)]);
         assert_eq!(saved.recognition_language.as_deref(), Some("fr"));
@@ -955,6 +874,41 @@ mod tests {
     }
 
     #[test]
+    fn live_join_mode_preference_persists_and_publishes_mobile_style_join() {
+        use super::super::{Request, run_with_platform, Update};
+        use std::sync::mpsc;
+        use utterlane_desktop::app_data::AppData;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = AppData::open(root.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (ui, events) = mpsc::channel();
+        tx.send(Request::CapturePreference(CapturePreference::LiveJoinMode(
+            LiveJoinMode::MobileTimestamp,
+        )))
+        .unwrap();
+        tx.send(Request::Quit).unwrap();
+        run_with_platform(
+            workspace,
+            rx,
+            tx,
+            ui,
+            || Ok(vec![]),
+            || Ok(vec![]),
+            |_| panic!("no clipboard action requested"),
+        );
+        assert_eq!(
+            Settings::load(root.path()).unwrap().live_join_mode,
+            LiveJoinMode::MobileTimestamp
+        );
+        assert!(events.try_iter().any(|update| matches!(
+            update,
+            Update::CapturePreferences(prefs)
+                if prefs.live_join_mode == LiveJoinMode::MobileTimestamp
+        )));
+    }
+
+    #[test]
     fn preferences_refuse_more_tracks_or_longer_names_than_the_native_receipt_can_open() {
         let mut names: Vec<_> = (0..=MAX_ROUTES).map(|i| format!("Input {i}")).collect();
         let too_long = "x".repeat(MAX_LABEL + 1);
@@ -976,5 +930,15 @@ mod tests {
             .is_err()
         );
         assert_eq!(selected(&settings, "Meeting").len(), MAX_ROUTES);
+    }
+
+    #[test]
+    fn live_join_mode_is_frozen_at_start_and_defaults_to_boundary_safe() {
+        let mut settings = Settings::default();
+        let first = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
+        settings.live_join_mode = LiveJoinMode::MobileTimestamp;
+        let second = TakeSnapshot::from_settings(&settings, "Dictation", &devices()).unwrap();
+        assert_eq!(first.live_join_mode, LiveJoinMode::DesktopBoundarySafe);
+        assert_eq!(second.live_join_mode, LiveJoinMode::MobileTimestamp);
     }
 }

@@ -5,10 +5,7 @@ use super::{
     view::{action, card, heading, hint},
 };
 use crate::workspace::{keyboard_pick_list, keyboard_toggle, named_keyboard_radio};
-use iced::{
-    Center, Element,
-    widget::{Column, column, container, row, text, tooltip},
-};
+use iced::{Element, widget::{Column, column}};
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
     AudioRoute, CapturePreference, CapturePreferences, CueKind, MODES, route_label,
@@ -99,33 +96,12 @@ impl fmt::Display for ResourceCount {
 
 impl Preferences {
     pub(super) fn advanced(&self) -> Element<'_, Message> {
-        let enabled = self.routes.confirmed.as_ref().is_some_and(|prefs| prefs.pre_normalize_live_audio);
-        let writable = self.writable == Some(true) && self.routes.confirmed.is_some();
-        let message = change(CapturePreference::PreNormalizeLiveAudio(!enabled));
-        let toggle = crate::workspace::animated_switch(
-            enabled,
-            writable,
-            message.clone(),
-        );
-        let choice = row![toggle, text("Pre-normalize to 16 kHz").size(14)]
-            .spacing(10)
-            .align_y(Center);
-        let control = crate::workspace::keyboard_choice(choice.into(), writable.then_some(message));
-        let info = tooltip(
-            container(text("ⓘ").size(17)).padding([2, 4]),
-            text("Experimental. For new recordings with compatible live recognition, converts the input to 16 kHz mono when that reduces the data sent. This setting does not change how audio is saved.\n\nFor 48 kHz stereo, this sends about one-sixth as much audio through the pipe.\n\nConversion adds a processing step and has not been shown to speed up decoding.")
-                .size(13)
-                .width(280),
-            tooltip::Position::Bottom,
+        card(
+            "Streaming recognition",
+            column![hint(
+                "Recognition follows Utterlane Desktop's bounded-window streaming pipeline: one decode per bounded window, centered pause cuts and append-only seam ownership. Stop decodes only the uncommitted pending tail once. Choose the live join policy under General."
+            )],
         )
-        .gap(5)
-        .padding(9)
-        .snap_within_viewport(true)
-        .style(container::rounded_box);
-        let info = crate::workspace::focusable_tooltip(info);
-        card("Live recognition audio", column![
-            row![control, info].spacing(6).align_y(Center),
-        ])
     }
 
     pub(crate) fn discard_key(&self) -> utterlane_desktop::settings::DiscardKey {
@@ -488,16 +464,6 @@ impl Preferences {
         .into()
     }
 
-    pub(super) fn final_decode_view(&self) -> Element<'_, Message> {
-        let Some(state) = &self.routes.confirmed else {
-            return hint("Waiting for final decoding settings…");
-        };
-        keyboard_toggle(
-            state.final_decode, "Run a full final decode after Stop", self.writable == Some(true),
-            |on| change(CapturePreference::FinalDecode(on)),
-        )
-    }
-
     pub(super) fn model_idle_view(&self) -> Element<'_, Message> {
         #[derive(Clone, Copy, PartialEq)]
         struct Idle(Option<u32>);
@@ -624,8 +590,9 @@ mod tests {
         for expected in ["Live transcription", "Window boundary join"] {
             assert!(words.iter().any(|word| word == expected), "{expected}: {words:?}");
         }
-        assert!(words.iter().any(|word| word.contains("Mobile-style fast join assigns each word by start timestamp")));
-        assert!(words.iter().any(|word| word.contains("A recording in progress keeps the join mode chosen when it started")));
+        assert!(words.iter().any(|word| word.contains("Mobile-style fast join follows Utterlane Mobile")));
+        assert!(words.iter().any(|word| word.contains("Both modes finish Stop by decoding only the pending tail once")));
+        assert!(words.iter().any(|word| word.contains("recording in progress keeps the join mode chosen when it started")));
         assert_eq!(LIVE_JOIN_BOUNDARY_SAFE_LABEL, "Boundary-safe join (default)");
         assert_eq!(LIVE_JOIN_MOBILE_TIMESTAMP_LABEL, "Mobile-style fast join");
         assert!(matches!(
@@ -1014,26 +981,5 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn final_decode_changes_wait_for_a_confirmed_service_save() {
-        let mut prefs = Preferences {
-            writable: Some(true),
-            ..Default::default()
-        };
-        let change = || RouteMessage::Change(CapturePreference::FinalDecode(true));
-        assert!(prefs.apply_routes(change()).is_err());
-        prefs.routes.observe(&CapturePreferences::default());
-        assert!(matches!(
-            prefs.apply_routes(change()).unwrap(),
-            Effect::Request(Request::CapturePreference(CapturePreference::FinalDecode(
-                true
-            )))
-        ));
-        assert!(!prefs.routes.confirmed.as_ref().unwrap().final_decode);
-        prefs.routes.observe(&CapturePreferences {
-            final_decode: true,
-            ..Default::default()
-        });
-        assert!(prefs.routes.confirmed.as_ref().unwrap().final_decode);
-    }
+
 }

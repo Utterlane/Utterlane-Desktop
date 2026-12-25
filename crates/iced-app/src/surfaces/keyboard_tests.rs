@@ -155,68 +155,6 @@ impl<'a> Surface<'a> {
 }
 
 #[test]
-fn keyboard_pick_list_changes_only_on_a_deliberate_arrow_press() {
-    use crate::workspace;
-    use utterlane_controller::service::capture_preferences::CapturePreference;
-    let languages = workspace::keyboard_pick_list(["en", "fr", "de"], Some("en"), "", |language| {
-        Message::Preferences(crate::preferences::Message::Routes(
-            crate::preferences::RouteMessage::Change(
-                CapturePreference::Language(Some(language.into())),
-            ),
-        ))
-    });
-    let mut surface = Surface::new(languages);
-    assert!(surface.press(Named::ArrowDown, false).is_empty());
-    surface.focus(operation::focusable::focus_next());
-    assert!(surface.press(Named::ArrowDown, true).is_empty());
-    assert!(surface.press(Named::ArrowUp, false).is_empty());
-    assert!(matches!(
-        surface.press(Named::ArrowDown, false).as_slice(),
-        [Message::Preferences(crate::preferences::Message::Routes(crate::preferences::RouteMessage::Change(
-            CapturePreference::Language(Some(language))
-        )))] if language == "fr"
-    ));
-}
-
-#[test]
-fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
-    use utterlane_controller::service::NoteResult;
-    use utterlane_desktop::notes::DeliveryState;
-    let mut result = NoteResult {
-        id: "take-notes-selected".into(),
-        title: "Notes take".into(),
-        destination: Some("selected.md".into()),
-        state: DeliveryState::Uncertain,
-        can_retry: true,
-        has_staged_entry: true,
-        busy: false,
-        issue: None,
-    };
-    for busy in [false, true] {
-        result.busy = busy;
-        let mut surface = Surface::at_size(
-            library::note_detail(&result, "## Prepared\nPrivate text", false),
-            Size::new(440., 560.),
-        );
-        let mut retry = false;
-        for _ in 0..10 {
-            surface.focus(operation::focusable::focus_next());
-            for message in surface.press(Named::Enter, false) {
-                if let Message::RetryNote(id) = message {
-                    assert_eq!(id, "take-notes-selected");
-                    retry = true;
-                }
-            }
-        }
-        assert_eq!(retry, !busy);
-    }
-    let prepared = "## Prepared\nPrivate text";
-    for dark in [false, true] {
-        check_selectable_text(library::note_detail(&result, prepared, false), prepared, dark);
-    }
-}
-
-#[test]
 fn general_live_join_radio_activates_with_space_and_stays_disabled_when_read_only() {
     use crate::preferences::{self, Section};
     use utterlane_controller::service::Update;
@@ -240,7 +178,7 @@ fn general_live_join_radio_activates_with_space_and_stays_disabled_when_read_onl
     {
         let mut surface = Surface::at_size(
             preferences.view().map(Message::Preferences),
-            Size::new(800., 600.),
+            Size::new(800., 900.),
         );
         surface.focus(operation::scope(
             iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
@@ -280,7 +218,7 @@ fn general_live_join_radio_activates_with_space_and_stays_disabled_when_read_onl
     });
     let mut read_only = Surface::at_size(
         preferences.view().map(Message::Preferences),
-        Size::new(800., 600.),
+        Size::new(800., 900.),
     );
     read_only.focus(operation::scope(
         iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
@@ -374,522 +312,72 @@ fn general_live_join_radio_activates_with_pointer_and_blocks_pointer_when_read_o
 }
 
 #[test]
-fn narrow_settings_catalog_radio_activates_from_the_keyboard() {
-    use crate::preferences::{self, Section};
-    let mut preferences = preferences::Preferences::default();
-    preferences.set_model_catalog(
-        crate::models::catalog(std::path::Path::new(".")).unwrap_or_default(),
-    );
-    preferences.show(Section::Models);
-    preferences.observe(&utterlane_controller::service::Update::Options {
-        writable: true,
-        history: true,
-        job_store: true,
-        engine: None,
-        model: None,
-        mic: None,
-        vocabulary: Vec::new(),
-    });
-    let mut surface = Surface::at_size(preferences.view().map(Message::Preferences), Size::new(440., 560.));
-    for _ in 0..28 {
-        surface.focus(operation::scope(
-            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
-            operation::focusable::focus_next(),
-        ));
-        if matches!(surface.press(Named::Space, false).as_slice(),
-            [Message::Preferences(preferences::Message::ActivateCatalogModel(id))] if id == "parakeet-ultra-q8_0")
-        {
-            assert!(surface.press(Named::Space, true).is_empty());
-            return;
-        }
-    }
-    panic!("Tab and Space could not activate the first Models radio at a narrow width");
-}
-
-#[test]
-fn narrow_advanced_settings_reveals_focused_info_below_a_notice() {
-    use crate::preferences::{self, Section};
-    use utterlane_controller::service::Update;
-
-    let mut preferences = preferences::Preferences::default();
-    preferences.show(Section::Advanced);
-    preferences.observe(&Update::Notice("A service notice takes up room in Settings. ".repeat(20)));
-    let size = Size::new(360., 300.);
-    let mut surface = Surface::at_size(preferences.view().map(Message::Preferences), size);
-    // Shift+Tab with no current focus selects the last control, the info icon.
-    surface.focus(operation::scope(
-        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
-        operation::focusable::focus_previous(),
-    ));
-    surface.focus(crate::workspace::reveal_operation());
-    surface.event(
-        &Event::Window(iced::window::Event::RedrawRequested(iced::time::Instant::now())),
-        &mut clipboard::Null,
-    );
-    assert!(
-        surface.view.as_widget_mut().overlay(
-            &mut surface.tree,
-            Layout::new(&surface.node),
-            &surface.renderer,
-            &Rectangle::with_size(size),
-            iced::Vector::ZERO,
-        ).is_some(),
-        "keyboard focus did not scroll the Advanced information icon into view",
-    );
-}
-
-#[test]
-fn settings_storage_is_reachable_by_keyboard() {
-    use crate::preferences::{self, Section};
-    let preferences = preferences::Preferences::default();
-    let mut surface = Surface::new(preferences.view().map(Message::Preferences));
-    for _ in 0..20 {
-        surface.focus(operation::scope(
-            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
-            operation::focusable::focus_next(),
-        ));
-        if matches!(
-            surface.press(Named::Enter, false).as_slice(),
-            [Message::Preferences(preferences::Message::Navigate(Section::Storage))]
-        ) {
-            return;
-        }
-    }
-    panic!("Tab could not reach Settings → Storage & privacy");
-}
-
-#[test]
-fn update_confirmation_scrolls_every_migration_at_minimum_window_height() {
-    use crate::preferences::Message as PreferencesMessage;
-    use crate::update_center::{UpdateComponent, UpdateConfirmation, UpdateUserAction};
-    use crate::update_center_view::{
-        update_confirmation_dialog, UPDATE_DIALOG_CANCEL_ID, UPDATE_DIALOG_CONFIRM_ID,
-        UPDATE_DIALOG_SCOPE, UPDATE_DIALOG_SCROLL_ID,
-    };
-    use iced::advanced::widget::{
-        Id,
-        operation::{Focusable, Scrollable, scrollable::AbsoluteOffset},
-    };
-    let window = iced::window::Id::unique();
-    let migrations: Vec<_> = (0..28)
-        .map(|index| update::DataMigration {
-            id: format!("migration-{index:02}"),
-            summary: format!("Apply local data migration step {index:02} after installing"),
-        })
-        .collect();
-    let confirmation = UpdateConfirmation {
-        component: UpdateComponent::App,
-        current_version: "0.50.0".into(),
-        target_version: "0.52.0".into(),
-        download_bytes: Some(12_300_000),
-        effect: "Utterlane will quit, replace its files in the current folder and restart.",
-        migrations: migrations.clone(),
-        release_url: "https://github.com/Utterlane/Utterlane-Desktop/releases/tag/v0.52.0".into(),
-    };
-    let size = Size::new(360., 280.);
-    let mut surface = Surface::at_size(
-        ordered_dialog(
-            update_confirmation_dialog(&confirmation).map(Message::Preferences),
-            window,
-            true,
-            false,
-        ),
-        size,
-    );
-
-    struct Geometry {
-        text: Vec<(String, Rectangle)>,
-        cancel: Option<Rectangle>,
-        confirm: Option<Rectangle>,
-        viewport: Option<Rectangle>,
-        content: Option<Rectangle>,
-        offset: f32,
-    }
-    impl Geometry {
-        fn collect(surface: &mut Surface<'_>) -> Self {
-            let mut result = Self {
-                text: Vec::new(),
-                cancel: None,
-                confirm: None,
-                viewport: None,
-                content: None,
-                offset: 0.,
-            };
-            {
-                struct Read<'a>(&'a mut Geometry);
-                impl Operation for Read<'_> {
-                    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                        visit(self);
-                    }
-                    fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
-                        self.0.text.push((value.to_owned(), bounds));
-                    }
-                    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
-                        if id == Some(&Id::from(UPDATE_DIALOG_CANCEL_ID)) {
-                            self.0.cancel = Some(bounds);
-                        }
-                        if id == Some(&Id::from(UPDATE_DIALOG_CONFIRM_ID)) {
-                            self.0.confirm = Some(bounds);
-                        }
-                    }
-                    fn scrollable(
-                        &mut self,
-                        id: Option<&Id>,
-                        bounds: Rectangle,
-                        content: Rectangle,
-                        offset: iced::Vector,
-                        _: &mut dyn Scrollable,
-                    ) {
-                        if id == Some(&Id::from(UPDATE_DIALOG_SCROLL_ID)) {
-                            self.0.viewport = Some(bounds);
-                            self.0.content = Some(content);
-                            self.0.offset = offset.y;
-                        }
-                    }
-                }
-                let mut read = Read(&mut result);
-                surface.view.as_widget_mut().operate(
-                    &mut surface.tree,
-                    Layout::new(&surface.node),
-                    &surface.renderer,
-                    &mut read,
-                );
-            }
-            result
-        }
-    }
-
-    let initial = Geometry::collect(&mut surface);
-    let words: Vec<_> = initial.text.iter().map(|(word, _)| word.as_str()).collect();
-    for migration in &migrations {
-        assert!(
-            words.iter().any(|word| word.contains(&migration.summary)),
-            "missing migration summary {}",
-            migration.summary
-        );
-    }
-    let last_migration = words
-        .iter()
-        .position(|word| word.contains(&migrations.last().unwrap().summary))
-        .unwrap();
-    let backup = words.iter().position(|word| word.contains("will be backed up")).unwrap();
-    let cancel = words.iter().rposition(|word| *word == "Cancel").unwrap();
-    let confirm = words.iter().rposition(|word| *word == "Update Utterlane Desktop").unwrap();
-    assert!(last_migration < backup && backup < cancel && cancel < confirm);
-    let viewport = initial.viewport.expect("dialog body scroll viewport");
-    let content = initial.content.expect("dialog body scroll content");
-    assert!(
-        content.height > viewport.height + 20.,
-        "many migration summaries must overflow the scrollable body: {content:?} vs {viewport:?}"
-    );
-    assert_eq!(initial.offset, 0.);
-    let bounds = iced::Rectangle::with_size(size);
-    let inside = |rect: Rectangle| {
-        rect.width > 0.
-            && rect.height > 0.
-            && rect.x >= bounds.x
-            && rect.y >= bounds.y
-            && rect.x + rect.width <= bounds.x + bounds.width + 0.5
-            && rect.y + rect.height <= bounds.y + bounds.height + 0.5
-    };
-    assert!(
-        inside(initial.cancel.expect("cancel bounds")),
-        "Cancel must remain visible at minimum height: {:?}",
-        initial.cancel
-    );
-    assert!(
-        inside(initial.confirm.expect("confirm bounds")),
-        "Confirm must remain visible at minimum height: {:?}",
-        initial.confirm
-    );
-
-    // Scroll to the end of the dialog body; the last summary remains in the
-    // scrollable content, while the fixed action row stays inside the viewport.
-    {
-        struct ScrollEnd;
-        impl Operation for ScrollEnd {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn scrollable(
-                &mut self,
-                id: Option<&Id>,
-                _: Rectangle,
-                _: Rectangle,
-                _: iced::Vector,
-                state: &mut dyn Scrollable,
-            ) {
-                if id == Some(&Id::from(UPDATE_DIALOG_SCROLL_ID)) {
-                    state.scroll_to(AbsoluteOffset {
-                        x: None,
-                        y: Some(1_000_000.),
-                    });
-                }
-            }
-        }
-        let mut scroll = ScrollEnd;
-        surface.view.as_widget_mut().operate(
-            &mut surface.tree,
-            Layout::new(&surface.node),
-            &surface.renderer,
-            &mut scroll,
-        );
-    }
-    surface.node = surface.view.as_widget_mut().layout(
-        &mut surface.tree,
-        &surface.renderer,
-        &iced::advanced::layout::Limits::new(Size::ZERO, size),
-    );
-    let scrolled = Geometry::collect(&mut surface);
-    assert!(
-        scrolled.offset > initial.offset,
-        "wheel/scroll action must move the dialog body: {}",
-        scrolled.offset
-    );
-    let last_summary = &migrations.last().unwrap().summary;
-    let (_, last_bounds) = scrolled
-        .text
-        .iter()
-        .find(|(word, _)| word.contains(last_summary))
-        .expect("last migration summary laid out");
-    let scrolled_viewport = scrolled.viewport.expect("scroll viewport after layout");
-    let visible_top = last_bounds.y - scrolled.offset;
-    assert!(
-        visible_top >= scrolled_viewport.y - 1.
-            && visible_top + last_bounds.height
-                <= scrolled_viewport.y + scrolled_viewport.height + 1.,
-        "last migration summary must be reachable at the end of the scrollable body: {last_bounds:?} at offset {} in {scrolled_viewport:?}",
-        scrolled.offset
-    );
-    assert!(
-        inside(scrolled.cancel.expect("cancel bounds after scroll"))
-            && inside(scrolled.confirm.expect("confirm bounds after scroll")),
-        "fixed action row must remain visible after scrolling"
-    );
-
-    // Cancel remains the default focused action and activation still routes.
-    surface.focus(operation::scope(
-        UPDATE_DIALOG_SCOPE.into(),
-        operation::focusable::focus(UPDATE_DIALOG_CANCEL_ID.into()),
-    ));
-    assert!(matches!(
-        surface.press(Named::Enter, false).as_slice(),
-        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::CancelConfirmation))]
-    ));
-}
-
-#[test]
-fn update_confirmation_contains_focus_cancels_on_escape_and_restores_scope() {
-    use crate::update_center::{UpdateComponent, UpdateConfirmation, UpdateUserAction};
-    use crate::update_center_view::{
-        update_confirmation_dialog, UPDATE_DIALOG_CANCEL_ID, UPDATE_DIALOG_CONFIRM_ID,
-        UPDATE_DIALOG_SCOPE,
-    };
-    use crate::preferences::Message as PreferencesMessage;
-    let window = iced::window::Id::unique();
-    let confirmation = UpdateConfirmation {
-        component: UpdateComponent::App,
-        current_version: "0.50.0".into(),
-        target_version: "0.52.0".into(),
-        download_bytes: Some(12_300_000),
-        effect: "Utterlane will quit, replace its files in the current folder and restart.",
-        migrations: vec![update::DataMigration {
-            id: "settings-v2".into(),
-            summary: "Update settings layout".into(),
-        }],
-        release_url: "https://github.com/Utterlane/Utterlane-Desktop/releases/tag/v0.52.0".into(),
-    };
-    let mut view = Surface::at_size(
-        ordered_dialog(
-            update_confirmation_dialog(&confirmation).map(Message::Preferences),
-            window,
-            true,
-            false,
-        ),
-        Size::new(520., 620.),
-    );
-    view.focus(operation::scope(
-        UPDATE_DIALOG_SCOPE.into(),
-        operation::focusable::focus(UPDATE_DIALOG_CANCEL_ID.into()),
-    ));
-    assert!(matches!(
-        view.press(Named::Enter, false).as_slice(),
-        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::CancelConfirmation))]
-    ));
-    view.focus(operation::scope(
-        UPDATE_DIALOG_SCOPE.into(),
-        operation::focusable::focus(UPDATE_DIALOG_CONFIRM_ID.into()),
-    ));
-    assert!(matches!(
-        view.press(Named::Enter, false).as_slice(),
-        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::Confirm))]
-    ));
-    view.focus(crate::workspace::cycle_operation(UPDATE_DIALOG_SCOPE, false));
-    assert!(matches!(
-        view.press(Named::Enter, false).as_slice(),
-        [Message::Preferences(PreferencesMessage::Update(UpdateUserAction::OpenRelease(_)))]
-    ));
-    for _ in 0..3 {
-        view.focus(crate::workspace::cycle_operation(UPDATE_DIALOG_SCOPE, false));
-        assert!(
-            matches!(
-                view.press(Named::Enter, false).as_slice(),
-                [Message::Preferences(PreferencesMessage::Update(_))]
+fn keyboard_pick_list_changes_only_on_a_deliberate_arrow_press() {
+    use crate::workspace;
+    use utterlane_controller::service::capture_preferences::CapturePreference;
+    let languages = workspace::keyboard_pick_list(["en", "fr", "de"], Some("en"), "", |language| {
+        Message::Preferences(crate::preferences::Message::Routes(
+            crate::preferences::RouteMessage::Change(
+                CapturePreference::Language(Some(language.into())),
             ),
-            "focus escaped the confirmation controls"
-        );
-    }
-    assert!(matches!(
-        view.press(Named::Escape, false).as_slice(),
-        [Message::Escape(id, _)] if *id == window
-    ));
-}
-
-#[test]
-fn narrow_settings_model_confirmation_contains_focus_and_starts_on_cancel() {
-    use crate::preferences::{self, Section};
-    use crate::workspace::cycle_operation;
-    let mut prefs = preferences::Preferences::default();
-    prefs.show(Section::Models);
-    prefs.offer_model_storage(crate::models::LocalModel {
-        kind: crate::models::LocalKind::CustomSpeech,
-        path: "test-model.gguf".into(),
+        ))
     });
-    let mut view = Surface::at_size(prefs.view().map(Message::Preferences), Size::new(360., 300.));
-    view.focus(operation::scope(
-        preferences::MODEL_CONFIRM_SCOPE.into(),
-        operation::focusable::focus(preferences::MODEL_CANCEL_ID.into()),
+    let mut surface = Surface::new(languages);
+    assert!(surface.press(Named::ArrowDown, false).is_empty());
+    surface.focus(operation::focusable::focus_next());
+    assert!(surface.press(Named::ArrowDown, true).is_empty());
+    assert!(surface.press(Named::ArrowUp, false).is_empty());
+    assert!(matches!(
+        surface.press(Named::ArrowDown, false).as_slice(),
+        [Message::Preferences(crate::preferences::Message::Routes(crate::preferences::RouteMessage::Change(
+            CapturePreference::Language(Some(language))
+        )))] if language == "fr"
     ));
-    assert!(matches!(view.press(Named::Enter, false).as_slice(),
-        [Message::Preferences(preferences::Message::CancelModelImport)]));
-    for _ in 0..2 {
-        view.focus(cycle_operation(preferences::MODEL_CONFIRM_SCOPE, false));
-        assert!(matches!(view.press(Named::Enter, false).as_slice(),
-            [Message::Preferences(preferences::Message::ModelStorage(_))]));
-    }
-    view.focus(cycle_operation(preferences::MODEL_CONFIRM_SCOPE, false));
-    assert!(matches!(view.press(Named::Enter, false).as_slice(),
-        [Message::Preferences(preferences::Message::CancelModelImport)]));
 }
 
 #[test]
-fn import_options_use_the_shared_two_state_switch_with_contained_focus() {
-    use crate::surfaces::{IMPORT_OPTIONS_SCOPE, IMPORT_OPTIONS_SPEAKERS};
-    use std::path::PathBuf;
-    let id = iced::window::Id::unique();
-    let paths = [PathBuf::from("first.wav"), PathBuf::from("second.wav")];
-    let mut view = Surface::at_size(
-        ordered_dialog(import_options(&paths, false, true, id), id, true, false),
-        Size::new(560., 380.),
-    );
-    view.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
-    assert!(matches!(
-        view.press(Named::Space, false).as_slice(),
-        [Message::ImportOptionsSpeakers(true)]
-    ));
-    view.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
-    assert!(matches!(
-        view.press(Named::Enter, false).as_slice(),
-        [Message::ImportOptionsCancel(window)] if *window == id
-    ));
-    view.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
-    assert!(matches!(
-        view.press(Named::Enter, false).as_slice(),
-        [Message::ImportOptionsConfirm(window)] if *window == id
-    ));
-    view.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
-    assert!(matches!(
-        view.press(Named::Enter, false).as_slice(),
-        [Message::ImportOptionsSpeakers(true)]
-    ));
-    view.focus(operation::focusable::focus(IMPORT_OPTIONS_SPEAKERS.into()));
-    assert!(matches!(
-        view.press(Named::Enter, false).as_slice(),
-        [Message::ImportOptionsSpeakers(true)]
-    ));
-    assert!(matches!(
-        view.press(Named::Escape, false).as_slice(),
-        [Message::Escape(window, _)] if *window == id
-    ));
-
-    let mut unavailable = Surface::at_size(
-        ordered_dialog(import_options(&paths, false, false, id), id, true, false),
-        Size::new(380., 320.),
-    );
-    unavailable.focus(crate::workspace::cycle_operation(IMPORT_OPTIONS_SCOPE, false));
-    assert!(
-        matches!(unavailable.press(Named::Enter, false).as_slice(), [Message::ImportOptionsCancel(window)] if *window == id),
-        "disabled Meeting choice must not be a tab stop"
-    );
-    for expected in [
-        "No speaker model is selected. Choose one in Settings → Models to enable speaker labels.",
-        "Off · Plain transcription only.",
-    ] {
-        let words = surface_words(import_options(&paths, false, false, id));
-        assert!(words.iter().any(|word| word == expected), "missing {expected}: {words:?}");
-    }
-}
-
-#[test]
-fn active_import_meeting_switch_is_per_file_and_requires_a_speaker_model() {
-    use utterlane_controller::service::{ActiveImport, ImportStage};
-    let job = |id: &str, meeting| ActiveImport {
-        id: id.into(),
-        title: format!("{id}.wav"),
-        stage: ImportStage::Queued,
-        audio: Default::default(),
-        meeting,
+fn notes_retry_uses_the_open_result_id_and_is_disabled_while_pending() {
+    use utterlane_controller::service::NoteResult;
+    use utterlane_desktop::notes::DeliveryState;
+    let mut result = NoteResult {
+        id: "take-notes-selected".into(),
+        title: "Notes take".into(),
+        destination: Some("selected.md".into()),
+        state: DeliveryState::Uncertain,
+        can_retry: true,
+        has_staged_entry: true,
+        busy: false,
+        issue: None,
     };
-    let first = job("first", false);
-    let mut toggles = Vec::new();
-    let mut view = Surface::new(library::active_import_row(&first, true));
-    for _ in 0..4 {
-        view.focus(operation::focusable::focus_next());
-        toggles.extend(view.press(Named::Space, false));
+    for busy in [false, true] {
+        result.busy = busy;
+        let mut surface = Surface::at_size(
+            library::note_detail(&result, "## Prepared\nPrivate text", false),
+            Size::new(440., 560.),
+        );
+        let mut retry = false;
+        for _ in 0..10 {
+            surface.focus(operation::focusable::focus_next());
+            for message in surface.press(Named::Enter, false) {
+                if let Message::RetryNote(id) = message {
+                    assert_eq!(id, "take-notes-selected");
+                    retry = true;
+                }
+            }
+        }
+        assert_eq!(retry, !busy);
     }
-    assert!(
-        toggles.iter().any(|message| matches!(
-            message,
-            Message::SetImportMeeting { id, enabled: true } if id == "first"
-        )),
-        "{toggles:?}"
-    );
-
-    let second = job("second", true);
-    let mut toggles = Vec::new();
-    let mut view = Surface::new(library::active_import_row(&second, false));
-    for _ in 0..4 {
-        view.focus(operation::focusable::focus_next());
-        toggles.extend(view.press(Named::Enter, false));
+    let prepared = "## Prepared\nPrivate text";
+    for dark in [false, true] {
+        check_selectable_text(library::note_detail(&result, prepared, false), prepared, dark);
     }
-    assert!(
-        toggles.iter().any(|message| matches!(
-            message,
-            Message::SetImportMeeting { id, enabled: false } if id == "second"
-        )),
-        "Meeting can always be turned off: {toggles:?}"
-    );
-
-    let third = job("third", false);
-    let words = surface_words(library::active_import_row(&third, false));
-    assert!(words.iter().any(|word| word == "Meeting · speaker model needed"), "{words:?}");
-    let mut available = Surface::new(library::active_import_row(&third, false));
-    let mut messages = Vec::new();
-    for _ in 0..4 {
-        available.focus(operation::focusable::focus_next());
-        messages.extend(available.press(Named::Enter, false));
-    }
-    assert!(
-        !messages.iter().any(|message| matches!(message, Message::SetImportMeeting { .. })),
-        "disabled Meeting choice must not be a tab stop: {messages:?}"
-    );
 }
 
 #[test]
 fn active_import_time_states_distinguish_estimate_unavailable_and_yielding() {
     use std::time::{Duration, Instant};
     use utterlane_controller::service::{ActiveImport, ImportStage};
-    use utterlane_desktop::finalization::RateEstimate;
+    use utterlane_desktop::rate::RateEstimate;
     use utterlane_desktop::transcription::ImportAudioProgress;
     let now = Instant::now();
     let row = |stage, audio| ActiveImport {

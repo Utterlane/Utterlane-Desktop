@@ -255,6 +255,22 @@ struct AdmittedSession {
 }
 
 impl Lease {
+    #[cfg(feature = "test-fixtures")]
+    pub(super) fn fixture_lease(worker: PathBuf, dll: PathBuf, backend: String) -> Self {
+        Self {
+            state: Arc::new(LeaseState {
+                paths: Paths {
+                    worker,
+                    dll,
+                    backend,
+                },
+                active: AtomicBool::new(false),
+                usable: AtomicBool::new(true),
+            }),
+            recording: None,
+        }
+    }
+
     pub(super) fn for_engine(executable: &Path, backend: &str) -> Option<Self> {
         if !ADMISSION.is_enabled()
             || !crate::engine::is_packaged_or_managed_executable(executable)
@@ -367,20 +383,47 @@ impl Lease {
         threads: Option<u16>,
         owned: Option<Range<u32>>,
     ) -> Result<Option<String>, AsrError> {
+        let owns_frames = owned.is_some();
         if !self.state.usable.load(Ordering::Acquire) {
-            return Ok(None);
+            return if owns_frames {
+                Err(AsrError::Io(
+                    "Decode a timed speech window",
+                    io::Error::other("resident speech worker is unavailable after an earlier failure"),
+                ))
+            } else {
+                Ok(None)
+            };
         }
         let Some(pcm) = request(input).map_err(|e| AsrError::Io("Read resident audio", e))? else {
-            return Ok(None);
+            return if owns_frames {
+                Err(AsrError::Io(
+                    "Decode a timed speech window",
+                    io::Error::other("resident speech worker cannot read this timed window"),
+                ))
+            } else {
+                Ok(None)
+            };
         };
         let Some(mut admitted) = self.open_session(model, model_file, cancel, draft, threads)? else {
-            return Ok(None);
+            return if owns_frames {
+                Err(AsrError::Io(
+                    "Decode a timed speech window",
+                    io::Error::other("resident speech worker is unavailable"),
+                ))
+            } else {
+                Ok(None)
+            };
         };
         let slot = &mut admitted.slot;
         let session = slot.as_mut().expect("a session was opened under the lock");
-        let owns_frames = owned.is_some();
         if owns_frames && session.protocol < TIMED_WORD_PROTOCOL {
-            return Ok(None);
+            return Err(AsrError::Io(
+                "Decode a timed speech window",
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "resident speech worker does not support timed words",
+                ),
+            ));
         }
         let result = session.decode(input, pcm, language, cancel, observer, owned);
         match result {
@@ -414,10 +457,12 @@ impl Lease {
                 if let Some(observer) = observer {
                     observer.progress(DecodeProgress::RESET);
                 }
-                if owns_frames && error.kind() == io::ErrorKind::TimedOut {
-                    return Err(AsrError::Io("Decode a timed speech window", error));
-                }
-                Ok(None)
+                let operation = if owns_frames {
+                    "Decode a timed speech window"
+                } else {
+                    "Decode a resident speech window"
+                };
+                Err(AsrError::Io(operation, error))
             }
         }
     }
@@ -584,6 +629,7 @@ struct Session {
     last_used: Instant,
 }
 
+#[derive(Debug)]
 enum Event {
     Ready(u8),
     Progress(DecodeProgress),
@@ -878,6 +924,15 @@ fn read_event(reader: &mut impl BufRead) -> io::Result<Event> {
     let text = std::str::from_utf8(&header)
         .map_err(|_| invalid())?
         .trim_end();
+    if text == "ERROR" || text.starts_with("ERROR ") {
+        let detail = text["ERROR".len()..].trim();
+        let message = if detail.is_empty() {
+            "resident speech worker reported an error".to_owned()
+        } else {
+            format!("resident speech worker reported an error: {detail}")
+        };
+        return Err(io::Error::other(message));
+    }
     if let Some(version @ ("1" | "2" | "3" | "4" | "5" | "6" | "7")) = text.strip_prefix("READY ") {
         return Ok(Event::Ready(version.as_bytes()[0] - b'0'));
     }
@@ -1211,8 +1266,12 @@ mod tests {
             returned.store(true, Ordering::Release);
             let events = events.lock().unwrap().clone();
             if failure {
-                assert!(result.is_ok(), "{result:?}");
-                assert!(result.unwrap().is_none());
+                let error = result.expect_err("worker ERROR must surface as a timed-decode failure");
+                let message = error.to_string();
+                assert!(
+                    message.contains("reported an error") || message.contains("timed speech window"),
+                    "unexpected error: {message}"
+                );
                 assert_eq!(
                     events,
                     [
@@ -1222,6 +1281,11 @@ mod tests {
                         }),
                         DecodeEvent::Progress(DecodeProgress::RESET),
                     ]
+                );
+                let second = engine.transcribe_timed_pcm16(&samples, 16_000, 1);
+                assert!(
+                    second.is_err(),
+                    "a disabled resident timed route must report an error, not Ok(None): {second:?}"
                 );
             } else {
                 assert_eq!(
@@ -1439,7 +1503,12 @@ mod tests {
             returned.store(true, Ordering::Release);
             let events = events.lock().unwrap().clone();
             if failure {
-                assert!(matches!(result, Err(super::super::AsrError::NoTranscript)), "{result:?}");
+                let error = result.expect_err("worker ERROR must surface as a resident timing failure");
+                let message = error.to_string();
+                assert!(
+                    message.contains("reported an error") || message.contains("resident speech window"),
+                    "unexpected error: {message}"
+                );
                 assert_eq!(
                     events,
                     [
@@ -1573,6 +1642,100 @@ mod tests {
             engine.transcribe_pcm16(&[100; 160], 16_000, 1),
             Err(AsrError::Io(_, error)) if error.kind() == io::ErrorKind::WouldBlock
         ));
+    }
+
+    #[test]
+    fn worker_error_response_is_parsed_as_an_error_not_an_event() {
+        let mut bytes = b"READY 7\nERROR\n".as_slice();
+        assert!(matches!(read_event(&mut bytes).unwrap(), Event::Ready(7)));
+        let error = read_event(&mut bytes).expect_err("ERROR must not be ignored");
+        assert!(
+            error.to_string().contains("reported an error"),
+            "unexpected ERROR message: {error}"
+        );
+        let detail = read_event(&mut b"ERROR native decode failed\n".as_slice()).unwrap_err();
+        assert!(detail.to_string().contains("native decode failed"));
+    }
+
+    #[test]
+    fn malformed_timed_words_are_surfaced_as_an_error_not_none() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, model) = timed_worker_engine(root.path(), "badtiming");
+        let marker = PathBuf::from(format!("{}.continue", model.display()));
+        let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+        let result = engine.transcribe_timed_pcm16_with_events(&samples, 16_000, 1, &|event| {
+            if event
+                == DecodeEvent::Progress(DecodeProgress {
+                    completed: 1,
+                    total: 4,
+                })
+            {
+                std::fs::write(&marker, b"continue").unwrap();
+            }
+        });
+        let error = result.expect_err("malformed timing must fail the timed window");
+        assert!(
+            error.to_string().contains("timed word"),
+            "unexpected malformed timing error: {error}"
+        );
+    }
+
+    #[test]
+    fn background_gate_pauses_timed_negotiation_and_decode_until_live_finishes() {
+        let _resident = admission_tests::Resident::enabled();
+        let negotiation_root = tempfile::tempdir().unwrap();
+        let (engine, _) = timed_worker_engine(negotiation_root.path(), "progress");
+        use std::sync::atomic::AtomicBool;
+        let paused = Arc::new(AtomicBool::new(true));
+        let engine = engine.for_background(paused.clone(), true);
+        let gate = paused.clone();
+        let negotiation = thread::spawn(move || engine.supports_timed_words());
+        thread::sleep(Duration::from_millis(80));
+        assert!(!negotiation.is_finished(), "background negotiation must wait while live capture is active");
+        gate.store(false, Ordering::Release);
+        assert!(negotiation.join().unwrap().unwrap());
+
+        let root = tempfile::tempdir().unwrap();
+        let (engine, model) = timed_worker_engine(root.path(), "progress");
+        let marker = PathBuf::from(format!("{}.continue", model.display()));
+        let paused = Arc::new(AtomicBool::new(true));
+        let engine = engine.for_background(paused.clone(), true);
+        let gate = paused.clone();
+        let marker_for_worker = marker.clone();
+        let samples: Vec<i16> = (0..320).map(|frame| (frame * 17) as i16).collect();
+        let worker = thread::spawn(move || {
+            engine.transcribe_timed_pcm16_with_events(&samples, 16_000, 1, &|event| {
+                if event
+                    == DecodeEvent::Progress(DecodeProgress {
+                        completed: 1,
+                        total: 4,
+                    })
+                {
+                    std::fs::write(&marker_for_worker, b"continue").unwrap();
+                }
+            })
+        });
+        thread::sleep(Duration::from_millis(120));
+        assert!(!marker.exists(), "background timed decode started while paused");
+        assert!(!worker.is_finished());
+        gate.store(false, Ordering::Release);
+        let words = worker.join().unwrap().unwrap().unwrap();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "hello");
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn older_protocol_timed_call_is_an_explicit_error_not_ok_none() {
+        let _resident = admission_tests::Resident::enabled();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _model) = timed_worker_engine(root.path(), "oldprotocol");
+        assert!(!engine.supports_timed_words().unwrap());
+        let error = engine
+            .transcribe_timed_pcm16(&[1; 160], 16_000, 1)
+            .expect_err("older resident protocol must not silently return None for a timed window");
+        assert!(error.to_string().contains("does not support timed words"), "{error}");
     }
 
     #[test]

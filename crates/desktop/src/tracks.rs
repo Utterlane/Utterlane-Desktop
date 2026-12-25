@@ -4,7 +4,7 @@
 pub mod release;
 
 use super::{
-    CaptureArchive, CaptureSource, EngineSelection, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
+    CaptureArchive, CaptureSource, HourlyReminder, InputError, InputFormat, InputStatus, PcmSink,
     RecordingAwareness, RunningTake, Take, publish_new,
 };
 use crate::retention::RetentionPolicy;
@@ -43,6 +43,9 @@ pub struct TrackRoute {
 pub struct TrackReceipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub one_speaker: bool,
+    /// True when this capture ran the live streaming transcription session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streamed_live: bool,
     version: u8,
     pub take_id: String,
     pub started_unix_ms: u64,
@@ -480,7 +483,7 @@ impl Prepared {
         language: Option<&str>,
         retention: Option<RetentionPolicy>,
     ) -> io::Result<Self> {
-        Self::new_with_capture_choices(root, id, sources, language, retention, false)
+        Self::new_with_capture_choices(root, id, sources, language, retention, false, false)
     }
 
     fn new_with_capture_choices(
@@ -490,6 +493,7 @@ impl Prepared {
         language: Option<&str>,
         retention: Option<RetentionPolicy>,
         one_speaker: bool,
+        streamed_live: bool,
     ) -> io::Result<Self> {
         let dir = group_dir(root, id)?;
         if !(1..=MAX_ROUTES).contains(&sources.len()) {
@@ -499,6 +503,7 @@ impl Prepared {
         let epoch = Instant::now();
         let receipt = TrackReceipt {
             one_speaker,
+            streamed_live,
             version: if retention.is_some() { 2 } else { 1 },
             take_id: id.to_owned(),
             started_unix_ms: wall
@@ -597,10 +602,13 @@ impl Prepared {
         &self,
         root: &Path,
         index: usize,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
     ) -> io::Result<PcmSink> {
-        let mut sink =
-            PcmSink::with_selection(root, &self.receipt.tracks[index].journal_id, selection)?;
+        let mut sink = PcmSink::with_selection(
+            root,
+            &self.receipt.tracks[index].journal_id,
+            selection,
+        )?;
         sink.standalone_root = None;
         if self.compress {
             let (result, cancel, pending) = crate::retention::compressed::pending_archive();
@@ -713,7 +721,6 @@ pub struct MultiTrackTake {
 #[derive(Clone, Copy, Default)]
 pub struct CaptureBehavior {
     pub one_speaker: bool,
-    pub pre_normalize_live_audio: bool,
     pub live_join_mode: crate::settings::LiveJoinMode,
 }
 
@@ -723,22 +730,20 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
     ) -> io::Result<Self> {
         let group = Prepared::new(
             root,
             id,
             &sources,
-            selection.as_ref().and_then(|s| s.language.as_deref()),
+            None,
         )?;
         Self::open_group(
             root,
             group,
-            selection,
             None,
             None,
-            false,
-            crate::settings::LiveJoinMode::DesktopBoundarySafe,
+            None,
+            crate::settings::LiveJoinMode::default(),
         )
     }
 
@@ -747,7 +752,7 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
     ) -> io::Result<Self> {
@@ -759,7 +764,7 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
@@ -771,7 +776,7 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
@@ -785,7 +790,7 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
@@ -800,14 +805,22 @@ impl MultiTrackTake {
         root: &Path,
         id: &str,
         sources: Vec<CaptureSource>,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
         language: Option<&str>,
         retention: RetentionPolicy,
         live_text: Option<std::sync::mpsc::Sender<String>>,
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
         behavior: CaptureBehavior,
     ) -> io::Result<Self> {
-        let group = Prepared::new_with_capture_choices(root, id, &sources, language, Some(retention), behavior.one_speaker)?;
+        let group = Prepared::new_with_capture_choices(
+            root,
+            id,
+            &sources,
+            language,
+            Some(retention),
+            behavior.one_speaker,
+            selection.is_some(),
+        )?;
         let speakers = if behavior.one_speaker { None } else { speakers };
         Self::open_group(
             root,
@@ -815,7 +828,6 @@ impl MultiTrackTake {
             selection,
             live_text,
             speakers,
-            behavior.pre_normalize_live_audio,
             behavior.live_join_mode,
         )
     }
@@ -823,10 +835,9 @@ impl MultiTrackTake {
     fn open_group(
         root: &Path,
         group: Prepared,
-        selection: Option<EngineSelection>,
+        selection: Option<crate::transcription::EngineSelection>,
         live_text: Option<std::sync::mpsc::Sender<String>>,
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
-        pre_normalize_live_audio: bool,
         live_join_mode: crate::settings::LiveJoinMode,
     ) -> io::Result<Self> {
         let speakers = std::sync::Mutex::new(speakers);
@@ -835,9 +846,7 @@ impl MultiTrackTake {
             let selection = if index == 0 { selection.clone() } else { None };
             let mut sink = group.sink(root, index, selection)?;
             if index == 0 {
-                sink = sink
-                    .with_pre_normalized_live_audio(pre_normalize_live_audio)
-                    .with_live_join_mode(live_join_mode);
+                sink = sink.with_live_join_mode(live_join_mode);
                 sink.live_text = live_text.clone();
                 if let Some(speakers) = speakers.lock().unwrap().take() {
                     sink.attach_live_speakers(speakers);

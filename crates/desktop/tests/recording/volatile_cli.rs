@@ -15,17 +15,36 @@ fn main() {
         );
         return;
     }
+    if model.file_stem().and_then(|stem| stem.to_str()) == Some("background-marker") {
+        let _ = std::fs::write(model.with_extension("ran"), b"ran");
+    }
     let mut wav = Vec::new();
     io::stdin().read_to_end(&mut wav).unwrap();
     assert_eq!(&wav[..4], b"RIFF");
+    if model.file_stem().and_then(|stem| stem.to_str()) == Some("live-fail") {
+        let calls = model.with_extension("calls");
+        let count = std::fs::read_to_string(&calls)
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0)
+            + 1;
+        let _ = std::fs::write(&calls, count.to_string());
+        if count == 1 {
+            println!("live committed prefix");
+            return;
+        }
+        eprintln!("synthetic live backend failure");
+        std::process::exit(1);
+    }
     if model.file_stem().unwrap() == "count-decoded" {
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16000);
         println!("{} decoded frames", (wav.len() - 44) / 2);
         return;
     }
     if let Some(rate) = match model.file_stem().and_then(|stem| stem.to_str()) {
-        Some("count-frames") => Some(10),
+        Some("count-frames") => Some(16_000),
         Some("count-import") => Some(16_000),
+        Some("background-marker") => Some(16_000),
         _ => None,
     } {
         let pcm = &wav[44..];

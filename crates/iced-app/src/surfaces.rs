@@ -182,8 +182,8 @@ pub(crate) fn capture_interruption(app: &App, from_hud: bool) -> Element<'_, Mes
     .into()
 }
 
-/// The workspace mirror of the HUD finalization track. The percentage and remaining time come
-/// from the same shared tracker, so switching surfaces cannot show a different estimate.
+/// The workspace mirror of the HUD finalization track. It shows the same measured percentage
+/// as the HUD without an ETA or replay projection.
 fn finishing_progress_card(
     display: crate::app::hud::FinishingDisplay,
     style: progress::ProgressBarStyle,
@@ -358,24 +358,35 @@ mod button_tests {
     }
 
     #[test]
-    fn stale_finishing_card_presents_estimate_unavailable_with_the_measured_percentage() {
+    fn finishing_card_shows_measured_percentage_without_an_eta() {
         for (fraction, percentage) in [(0.47, "47%"), (1.0, "100%")] {
             let card = finishing_progress_card(
                 crate::app::hud::FinishingDisplay {
                     fraction: Some(fraction),
-                    title: "Transcribing",
+                    title: "Labeling speakers",
                     reason: None,
                     replay: false,
-                    measurement: "Estimate unavailable".into(),
-                    estimate_unavailable: true,
+                    measurement: percentage.into(),
+                    estimate_unavailable: false,
                 },
                 crate::progress::ProgressBarStyle::BarberPole,
             );
             let words = surface_words(card);
-            assert!(words.iter().any(|word| word == "Estimate unavailable"), "{words:?}");
+            assert!(words.iter().any(|word| word == "Labeling speakers"), "{words:?}");
             assert!(words.iter().any(|word| word == percentage), "{words:?}");
-            assert!(words.iter().all(|word| !word.starts_with('≈') && word != "No ETA"), "{words:?}");
-            assert!(words.iter().all(|word| word != "Finishing…"), "{words:?}");
+            assert!(
+                words.iter().all(|word| word != "Estimate unavailable"
+                    && word != "No ETA"
+                    && !word.starts_with('≈')
+                    && !word.contains("left")
+                    && word != "Finishing…"),
+                "{words:?}"
+            );
+            assert!(
+                words.iter().all(|word| word != "Reprocessing audio"
+                    && !word.contains("live segments")),
+                "{words:?}"
+            );
         }
     }
 
@@ -387,12 +398,11 @@ mod button_tests {
         for dark in [false, true] {
             for style in ProgressBarStyle::ALL {
                 let theme = crate::workspace::theme(dark);
-                // The replay reason wraps above the track, so the card needs room for both rows.
                 let size = Size::new(420., 120.);
                 let render = |fraction: f64| {
                     let mut element = finishing_progress_card(crate::app::hud::FinishingDisplay {
-                        fraction: Some(fraction), title: "Reprocessing audio", reason: Some("Reprocessing audio: live segments could not be joined reliably."),
-                        replay: true, measurement: "≈ 30s left".into(), estimate_unavailable: false,
+                        fraction: Some(fraction), title: "Labeling speakers", reason: None,
+                        replay: false, measurement: format!("{}%", crate::app::hud::percentage(fraction)), estimate_unavailable: false,
                     }, style);
                     let mut renderer = Renderer::new(Font::DEFAULT, Pixels(15.));
                     let mut tree = Tree::new(element.as_widget());
