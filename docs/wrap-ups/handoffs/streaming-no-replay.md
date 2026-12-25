@@ -1,6 +1,10 @@
 # Handoff: streaming transcription no-replay and dual join policies
 
-**Status:** Implemented on branch `fix/streaming-no-replay`, based on current `main` `9a3a79e` (Desktop 0.51.6). The reviewed streaming core from `feat/mobile-transcription-pipeline` (`9a3d0e5`) was merged into the branch at `207952f` with its full history preserved; retention autosave and all main changes remain. No merge to main, push, tag, release or version bump was made.
+**Status:** Implemented and benchmarked on branch `fix/streaming-no-replay`, based on current `main` `9a3a79e` (Desktop 0.51.6). The reviewed streaming core from `feat/mobile-transcription-pipeline` (`9a3d0e5`) was merged into the branch at `207952f` with its full history preserved; retention autosave and all main changes remain. Production code tip is `35834778f6fd0742e12f248508adc1c50801ad65`; test-only model benchmark harness is commit `1332b29dad3ffd58d9b7e50f37d1896ff7142d62`. Benchmark evidence is in [docs/qa/2026-12-25-streaming-no-replay-benchmark.md](../../qa/2026-12-25-streaming-no-replay-benchmark.md). No merge to main, push, tag or GitHub release was made by this handoff commit.
+
+## Dual join policies and the raw Mobile option
+
+`LiveJoinMode` has two serialized values: `desktop_boundary_safe` (default) and `mobile_timestamp`. The second mode is not a third policy and needs no third option: `MobileTimestamp` runs the reviewed raw Mobile port from `feat/mobile-transcription-pipeline` tip `9a3d0e5` directly. Independent code comparison confirmed the same `SeamReconciler::accept`, candidate text concatenation/trim, `StreamingCorrections` delivery, owned frame ranges, sink-empty suppression, processed observation, latched decode failure and one pending-tail Stop decode as `9a3d0e5`; the only post-port changes are the mode branch and the live-start policy plumbing. `TranscriptionSession::new` defaults to `MobileTimestamp` for the raw port/importer compatibility, while live capture explicitly applies the setting snapshotted at Start. On the model-backed repeated-JFK fixture the raw Mobile-style candidate produced 160/160 words with no duplicates, while `main`'s older timestamp-only opt-in produced 164 words (4 duplicate insertions).
 
 ## Implemented phases
 
@@ -12,20 +16,47 @@
 | P4 | Resident `ERROR` and malformed timed output are explicit errors, never `Ok(None)`; timed errors do not fall back to plain re-decode; older protocol and disabled routes return errors. | `local_asr` library 75 passed: `worker_error_response_is_parsed_as_an_error_not_an_event`, `malformed_timed_words_are_surfaced_as_an_error_not_none`, `older_protocol_timed_call_is_an_explicit_error_not_ok_none` |
 | P5 | Source/recognition frame conversion stays centralized in `recording::source_frame_for_recognition` / `recognition_frame_for_source`; the ported core uses the 16 kHz mono session clock and existing 48 kHz stereo frame-math regressions pass. | Desktop library 136 passed serial; `recording::frame_math_tests`, `transcription::tests::long_take_streams_progressively_and_stop_decodes_only_pending_tail_once` |
 | P6 | Settings → General → Live transcription restores the two native radio controls and hints; Advanced describes the streaming pipeline. Updated `deliberate-differences.md`, `docs/design-kit/README.md`, `COMMON_PITFALLS.md` and `TODO.md`. Added keyboard and pointer tests for both modes and read-only blocking. | `surfaces::keyboard_tests::{general_live_join_radio_activates_with_space_and_stays_disabled_when_read_only,general_live_join_radio_activates_with_pointer_and_blocks_pointer_when_read_only}`, routes and Iced suites |
-| P7 | Deterministic acceptance suites completed on Windows x64; model-backed benchmark and native Windows smoke remain merge gates. | See verification below |
+| P7 | Deterministic acceptance suites completed on Windows x64, and the Windows x64 AVX2 model-backed benchmark completed on 2026-12-25 (see below). Hosted Linux/macOS builds and native manual smoke remain separate release gates to record after the tag workflow runs. | See verification and benchmark sections below |
 
-## Verification
+## Model-backed benchmark
 
-- `crates/desktop/Cargo.toml` full crate matrix: 134 library passed, 8 ignored; all integration binaries passed (app_data 1, capture_consent 7, cli_live 3, ffmpeg_import 1, launch 3, migration 23, notes 11, notes_cli 3, recording 4 passed/1 ignored, retention 18, settings 4, vocabulary 3). Final serial library rerun including the two live tests: **136 passed, 0 failed, 8 ignored**. One transient migration save-write failure passed immediately in isolation and in the full serial rerun (existing Windows file-write flake).
+The standard report is [docs/qa/2026-12-25-streaming-no-replay-benchmark.md](../../qa/2026-12-25-streaming-no-replay-benchmark.md), produced by the test-only harness in `crates/desktop/tests/live_streaming_benchmark.rs` (`measure_live_streaming_no_replay`, ignored) and the local runner under `.utl-build\streaming-no-replay-bench`. Windows 11 x64, Intel i7-12700H, Parakeet Ultra Q8_0 (`ebf1186c...`, 674,342,400 bytes), CrispASR AVX2 tier, 4 threads, 48 kHz mono, real-time 25 ms paced input; no qemu/LDPlayer instance occurred around any of the 18 scored runs (`qemu-guard.log`, 36 empty invalid lines).
+
+| Variant | n | Process-tree CPU s median (range) | Wall s median | Stop-to-final ms median (range) | Peak RSS MiB | Normalized WER / edits | Replay |
+| --- | ---: | --- | ---: | --- | ---: | --- | --- |
+| boundary pauses baseline (`main` 9a3a79e) | 3 | 16.67 (16.39–22.23) | 71.49 | 2,830 (2,120–4,680) | 969.3 | 0.0% / 0 of 149 | 0/3 |
+| boundary pauses candidate (`3583477` + harness) | 3 | 17.81 (15.89–20.80) | 70.83 | 2,160 (1,890–3,740) | 968.3 | 0.0% / 0 of 149 | 0/3 |
+| boundary continuous baseline | 3 | 15.50 (14.98–15.98) | 62.42 | 1,970 (1,680–2,320) | 957.7 | 0.0% / 0 of 149; punctuation edits 2 | 0/3 |
+| boundary continuous candidate | 3 | 15.06 (14.84–16.72) | 63.19 | 2,770 (1,900–3,040) | 957.0 | 0.0% / 0 of 149; punctuation edits 1 | 0/3 |
+| Mobile pauses baseline (`main` older timestamp-only opt-in) | 1 | 16.92 | 70.61 | 1,870 | 968.8 | 0.0% / 0 of 149 | 0/1 |
+| Mobile pauses candidate (raw Mobile port) | 1 | 17.52 | 70.17 | 1,550 | 968.2 | 0.0% / 0 of 149 | 0/1 |
+| boundary JFK×20 baseline | 1 | 15.72 | 61.32 | 1,100 | 996.7 | 0.0% / 0 of 160 | 0/1 |
+| boundary JFK×20 candidate | 1 | 13.44 | 63.53 | 3,240 | 995.6 | 0.0% / 0 of 160 | 0/1 |
+| Mobile JFK×20 baseline (`main` older timestamp-only opt-in) | 1 | 14.61 | 61.33 | 1,070 | 996.7 | 2.5% / 4 insertions (164 words; old strict test exited 101 after reporting) | 0/1 |
+| Mobile JFK×20 candidate (raw Mobile port) | 1 | 13.53 | 61.96 | 1,730 | 995.2 | 0.0% / 0 of 160; 20/20 phrases | 0/1 |
+
+The CPU spread and individual paused pairs are mixed: pauses candidate median is +6.8% but ranges overlap heavily (baseline includes 22.23 s and candidate includes 20.80 s), while continuous is −2.8% with overlapping ranges. Stop-to-final medians move in opposite directions and overlap. No computational speed difference is demonstrated on this shared host; accuracy is preserved or improved (Mobile-style JFK duplicate insertions removed, continuous punctuation one edit better). Existing main already reuses quiet seams, so both paths report no replay on these fixtures; the port removes the replay/repair implementation structurally. First committed text was 12.40 s / 11.36 s for the candidate versus 12.64 s / 11.21 s baseline on pauses/continuous; baseline also showed a replaceable tentative draft at 6.68 s / 6.48 s, which the new pipeline does not publish. Hardware cycles/instructions, separate decoder-call/model-load timing, broader corpora, non-AVX2 tiers, stereo/16 kHz model runs, native Linux/macOS model runs, microphone capture and speaker labeling were not measured; see report limitations.
+
+## Deterministic verification
+
+- `crates/desktop/Cargo.toml` full crate matrix: 134 library passed, 8 ignored; all integration binaries passed (app_data 1, capture_consent 7, cli_live 3, ffmpeg_import 1, launch 3, migration 23, notes 11, notes_cli 3, recording 4 passed/1 ignored, retention 18, settings 4, vocabulary 3). Final serial library rerun including the two live tests: **136 passed, 0 failed, 8 ignored**. One transient migration save-write failure passed immediately in isolation and on the full serial rerun (existing Windows file-write flake).
 - `crates/iced-app` binary suite serial: **281 passed, 0 failed, 1 ignored**. One unrelated update boot test flaked in the first run and passed in isolation and the full serial rerun.
 - `crates/app/headless` library serial: **163 passed, 0 failed, 8 ignored**; one unrelated archive-release timing test flaked in the first serial run and passed immediately in isolation. `public_protocol`: **1 passed**.
 - `crates/local-asr` library serial: **75 passed, 0 failed, 3 ignored**.
 - `crates/platform-actions` library: **82 passed, 0 failed, 1 ignored**.
-- Python tooling scripts/tests are unchanged from main `9a3a79e`, where `tests/test_build_scratch.py` (14 passed) and `tests.test_build_release` (16 passed) were already verified.
+- Benchmark harness commit `1332b29` adds only an ignored Windows integration test; production code remains `3583477`, and the release workflow reruns the Windows/Linux/macOS test suites on the merged tree. Python tooling tests were verified on main `9a3a79e` where unchanged.
+
+## Independent review residuals (low severity, not blocking)
+
+No blocking correctness, replay, seam-ownership or cross-platform compile defect was found; `MobileTimestamp` matched the raw `9a3d0e5` path behaviorally. Two low-severity items are recorded rather than changed after benchmarking so the shipped code matches the measured candidate:
+
+- `crates/desktop/src/transcription/session.rs` `Output::fail_decode` flushes the pending Boundary-safe window and ignores any sink error, then stores the decode error. If both a sink commit and decode fail together, the storage error text is lost; the session still latches an error, preserves no retry/replay path and returns an error to the caller. A follow-up can combine both error texts and add a dual-failure regression.
+- `on_processed` is invoked for every decoded window even when Boundary-safe has not yet committed the pending window or skipped the next window. `LiveMonitor.processed_frames`/`committed_frames` can therefore lead journal commits during Boundary-safe recording; no production persistence, replay proof or user-visible progress bar currently consumes those counters (they are for diagnostics/benchmark instrumentation), and `skipped_frames`/warning behavior remains correct. A follow-up can report only committed window ranges.
 
 ## Remaining gates and limits
 
-- Real model-backed accuracy and speed benchmark (WER including repeats/casing, CPU-time/cycles, wall-clock latency, Stop-to-final) has not been run; the repository benchmark policy requires this before merge/enablement. No model weights or microphone input were used.
-- Native Windows smoke and Linux/macOS native builds were not run. The deterministic tests establish ownership, bounds, state-machine and warning contracts, not native qualification or real-model accuracy.
+- Native microphone/recognition smoke on Linux/macOS and the hosted four-target package workflow are recorded by the tag release workflow/receipt; this handoff commit does not claim them.
+- The model-backed benchmark covers Windows x64 AVX2 Parakeet Ultra Q8_0 with synthetic TTS and repeated public JFK only; broader human/noisy/multilingual audio, other CPU tiers, 16 kHz/48 kHz stereo model runs, speaker labeling or thermal/battery behavior remain untested.
 - Live join mode applies to new live recordings and is snapshotted at Start; explicit recovery, imports and fresh relabel jobs use the shared bounded-window session with its Mobile seam policy. They remain explicit bounded-window first passes, never automatic Stop replays.
 - `pre_normalize_live_audio` and `final_decode` were retired; legacy settings files still load because unknown fields are ignored and rewritten without them.
+- Target release: classic merge into `main` (after `9a3a79e`), then one minor SemVer bump to `0.52.0`, push, tag `v0.52.0`, and attach the verified 15-asset hosted set to the GitHub release; this commit records the pre-merge candidate and benchmark, while the publication receipt is in the release store.

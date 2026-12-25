@@ -20,7 +20,7 @@ Branch: `fix/streaming-no-replay` from `main` at `9a3a79e` (Desktop 0.51.6). Thi
 - [x] P4: Verify resident `ERROR`, malformed timed output and timed-route errors never become `Ok(None)` or a replay; preserve local-asr regression tests.
 - [x] P5: Verify source/recognition frame-clock conversion and gap/progress calculations for 16 kHz mono and 48 kHz stereo; add/retain regression coverage.
 - [x] P6: Update Settings hierarchy, hints, design kit, deliberate differences, pitfalls and retirement of obsolete controls/legacy fields; add/update UI and keyboard tests.
-- [x] P7: Run deterministic suites for local-asr, desktop, controller/headless, iced-app, platform-actions and relevant Python tooling; record model-backed benchmark and native smoke as remaining merge gates.
+- [x] P7: Run deterministic suites for local-asr, desktop, controller/headless, iced-app, platform-actions and relevant Python tooling; run the model-backed Windows x64 AVX2 benchmark (report: [docs/qa/2026-12-25-streaming-no-replay-benchmark.md](../../qa/2026-12-25-streaming-no-replay-benchmark.md)). Hosted Linux/macOS builds and native manual smoke remain release-workflow/manual gates.
 
 ## Verification evidence
 
@@ -33,4 +33,5 @@ Branch: `fix/streaming-no-replay` from `main` at `9a3a79e` (Desktop 0.51.6). Thi
 | `local-asr` library | 75 passed, 0 failed, 3 ignored |
 | `platform-actions` library | 82 passed, 0 failed, 1 ignored |
 | Python tooling | unchanged from verified main `9a3a79e`; no script changes on this branch |
-| Model-backed benchmark / native smoke | not run; required merge gates per the repository benchmark policy |
+| Model-backed benchmark (Windows x64, AVX2 Parakeet Ultra Q8_0) | Completed 2026-12-25 on production code `3583477` plus test-only harness `1332b29`; [standard report](../../qa/2026-12-25-streaming-no-replay-benchmark.md). Pauses/continuous triplicates `0.0%` normalized WER (0/149 edits), no repeats, process-tree CPU practically unchanged within overlapping host spread (`16.67 -> 17.81 s` pauses, `15.50 -> 15.06 s` continuous), peak RSS within 1 MiB; boundary JFK×20 160/160 identical; raw Mobile-style JFK×20 160/160 versus old timestamp-only 164 words. No replay on either path (main already had quiet-seam reuse). |
+| Hosted release builds / native manual smoke | Recorded by the tag release workflow and publication receipt after merge; not run in this pre-merge verification |
