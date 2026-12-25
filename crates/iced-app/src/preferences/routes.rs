@@ -5,10 +5,7 @@ use super::{
     view::{action, card, heading, hint},
 };
 use crate::workspace::{keyboard_pick_list, keyboard_toggle, named_keyboard_radio};
-use iced::{
-    Center, Element,
-    widget::{Column, column, container, row, text, tooltip},
-};
+use iced::{Element, widget::{Column, column}};
 use std::{collections::BTreeSet, fmt, io};
 use utterlane_controller::service::capture_preferences::{
     AudioRoute, CapturePreference, CapturePreferences, CueKind, MODES, route_label,
@@ -85,6 +82,9 @@ fn change(value: CapturePreference) -> Message {
     Message::Routes(RouteMessage::Change(value))
 }
 
+const LIVE_JOIN_BOUNDARY_SAFE_LABEL: &str = "Boundary-safe join (default)";
+const LIVE_JOIN_MOBILE_TIMESTAMP_LABEL: &str = "Mobile-style fast join";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ResourceCount(u16);
 
@@ -99,7 +99,7 @@ impl Preferences {
         card(
             "Streaming recognition",
             column![hint(
-                "Recognition follows Utterlane Mobile's bounded-window pipeline: one decode per window, centered pause cuts and shared seam reconciliation. There is no live-mode switch."
+                "Recognition follows Utterlane Desktop's bounded-window streaming pipeline: one decode per bounded window, centered pause cuts and append-only seam ownership. Stop decodes only the uncommitted pending tail once. Choose the live join policy under General."
             )],
         )
     }
@@ -120,6 +120,32 @@ impl Preferences {
     fn discard_key_conflicts(&self, key: utterlane_desktop::settings::DiscardKey) -> bool {
         let Ok(chord) = key.to_string().parse::<platform_actions::Chord>() else { return false };
         platform_actions::Shortcut::ALL.into_iter().any(|shortcut| self.bindings().get(shortcut) == Some(chord))
+    }
+
+    pub(super) fn live_join_mode_control(&self) -> Element<'_, Message> {
+        use utterlane_desktop::settings::LiveJoinMode;
+        let selected = self.routes.confirmed.as_ref().map(|prefs| prefs.live_join_mode);
+        let enabled = self.writable == Some(true) && selected.is_some();
+        column![
+            named_keyboard_radio(
+                super::view::LIVE_JOIN_BOUNDARY_SAFE_ID,
+                LIVE_JOIN_BOUNDARY_SAFE_LABEL,
+                LiveJoinMode::DesktopBoundarySafe,
+                selected,
+                enabled,
+                |mode| change(CapturePreference::LiveJoinMode(mode)),
+            ),
+            named_keyboard_radio(
+                super::view::LIVE_JOIN_MOBILE_TIMESTAMP_ID,
+                LIVE_JOIN_MOBILE_TIMESTAMP_LABEL,
+                LiveJoinMode::MobileTimestamp,
+                selected,
+                enabled,
+                |mode| change(CapturePreference::LiveJoinMode(mode)),
+            ),
+        ]
+        .spacing(8)
+        .into()
     }
 
     pub(super) fn discard_key_control(&self) -> Element<'_, Message> {
@@ -548,6 +574,49 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    #[test]
+    fn live_join_mode_radio_shows_and_requests_mobile_style_join() {
+        use utterlane_desktop::settings::LiveJoinMode;
+        let mut prefs = Preferences {
+            writable: Some(true),
+            section: Section::General,
+            ..Default::default()
+        };
+        let change = || RouteMessage::Change(CapturePreference::LiveJoinMode(LiveJoinMode::MobileTimestamp));
+        assert!(prefs.apply_routes(change()).is_err());
+        prefs.routes.observe(&CapturePreferences::default());
+        let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+        for expected in ["Live transcription", "Window boundary join"] {
+            assert!(words.iter().any(|word| word == expected), "{expected}: {words:?}");
+        }
+        assert!(words.iter().any(|word| word.contains("Mobile-style fast join follows Utterlane Mobile")));
+        assert!(words.iter().any(|word| word.contains("Both modes finish Stop by decoding only the pending tail once")));
+        assert!(words.iter().any(|word| word.contains("recording in progress keeps the join mode chosen when it started")));
+        assert_eq!(LIVE_JOIN_BOUNDARY_SAFE_LABEL, "Boundary-safe join (default)");
+        assert_eq!(LIVE_JOIN_MOBILE_TIMESTAMP_LABEL, "Mobile-style fast join");
+        assert!(matches!(
+            prefs.apply_routes(change()).unwrap(),
+            Effect::Request(Request::CapturePreference(CapturePreference::LiveJoinMode(
+                LiveJoinMode::MobileTimestamp
+            )))
+        ));
+        assert_eq!(
+            prefs.routes.confirmed.as_ref().unwrap().live_join_mode,
+            LiveJoinMode::DesktopBoundarySafe,
+            "the radio waits for the controller acknowledgement"
+        );
+        prefs.routes.observe(&CapturePreferences {
+            live_join_mode: LiveJoinMode::MobileTimestamp,
+            ..Default::default()
+        });
+        assert_eq!(
+            prefs.routes.confirmed.as_ref().unwrap().live_join_mode,
+            LiveJoinMode::MobileTimestamp
+        );
+        prefs.writable = Some(false);
+        assert!(prefs.apply_routes(change()).is_err());
+    }
 
     #[test]
     fn home_meeting_switch_maps_off_automatic_and_one_speaker_without_silent_retargeting() {

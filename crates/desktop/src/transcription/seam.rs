@@ -138,6 +138,165 @@ impl SeamReconciler {
     }
 }
 
+/// One decoded window as a pending boundary-safe candidate. Window ownership is
+/// contiguous and checked against the next window before its words are emitted.
+#[derive(Clone, Debug)]
+pub struct BoundarySafeWindow {
+    owned_start: i64,
+    owned_end: i64,
+    start: usize,
+    words: Vec<Word>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundaryCommit {
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub text: String,
+    pub words: Vec<Word>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundarySkip {
+    pub start_frame: u64,
+    pub end_frame: u64,
+}
+
+impl BoundarySafeWindow {
+    pub fn new(window: &AudioWindow, words: Vec<Word>) -> Self {
+        Self {
+            owned_start: window.owned_start,
+            owned_end: window.owned_end,
+            start: words.partition_point(|word| word.start < window.owned_start),
+            words,
+        }
+    }
+
+    pub fn owned_end(&self) -> i64 {
+        self.owned_end
+    }
+
+    /// True when no candidate word start lies inside the quiet guard around `seam`.
+    pub fn places_words_clear_of_seam(&self, seam: i64, quiet: i64) -> bool {
+        seam >= quiet && self.bounds(seam, quiet).is_empty()
+    }
+
+    fn at(&self, index: usize) -> i64 {
+        self.words[index].start
+    }
+
+    fn bounds(&self, around: i64, radius: i64) -> std::ops::Range<usize> {
+        let low = around.saturating_sub(radius);
+        let high = around.saturating_add(radius);
+        let start = self.words.partition_point(|word| word.start < low);
+        let end = self.words.partition_point(|word| word.start <= high);
+        start..end
+    }
+
+    fn before_end(&self, frame: i64) -> usize {
+        self.words.partition_point(|word| word.start < frame)
+    }
+
+    fn commit(&self, end: usize) -> BoundaryCommit {
+        let start = self.start.min(self.words.len());
+        let end = end.max(start).min(self.words.len());
+        let committed = &self.words[start..end];
+        let raw: String = committed.iter().map(|word| word.text.as_str()).collect();
+        BoundaryCommit {
+            start_frame: self.owned_start.max(0) as u64,
+            end_frame: self.owned_end.max(0) as u64,
+            text: raw.trim().to_owned(),
+            words: committed.to_vec(),
+        }
+    }
+
+    /// Join the previous pending window with the next decoded window.
+    ///
+    /// Boundary-safe mode requires a shared word near the seam, or an
+    /// independently quiet boundary with both decodes placing words clear of the
+    /// quiet guard. A disagreement returns the committed previous window and the
+    /// owned range of the skipped next window; it never replays the take.
+    pub fn join(
+        self,
+        mut next: Self,
+        rate: i64,
+        quiet_boundary: bool,
+    ) -> Result<(BoundaryCommit, Self), (BoundaryCommit, BoundarySkip)> {
+        let seam = self.owned_end;
+        let jitter = rate * 3 / 10;
+        let radius = rate / 2;
+        let reach = radius + jitter;
+        let left = self.bounds(seam, reach);
+        let right = next.bounds(seam, reach);
+        let near_left = self.bounds(seam, radius);
+        let near_right = next.bounds(seam, radius);
+        let mut best = None;
+        let mut ambiguous_repeat = false;
+        for i in left.clone().filter(|&i| i >= self.start) {
+            let key = identity(&self.words[i].text);
+            if key.is_empty() {
+                continue;
+            }
+            for j in right.clone() {
+                let gap = self.at(i).abs_diff(next.at(j)) as i64;
+                if gap > jitter || key != identity(&next.words[j].text) {
+                    continue;
+                }
+                if self.at(i).abs_diff(seam) as i64 > radius
+                    && next.at(j).abs_diff(seam) as i64 > radius
+                {
+                    continue;
+                }
+                let before = i > self.start
+                    && j > 0
+                    && self.at(i - 1).abs_diff(next.at(j - 1)) as i64 <= jitter
+                    && identity(&self.words[i - 1].text) == identity(&next.words[j - 1].text);
+                let after = i + 1 < self.words.len()
+                    && j + 1 < next.words.len()
+                    && self.at(i + 1).abs_diff(next.at(j + 1)) as i64 <= jitter
+                    && identity(&self.words[i + 1].text) == identity(&next.words[j + 1].text);
+                // A lone word at two different times can be two genuine repetitions.
+                if gap != 0 && !before && !after {
+                    ambiguous_repeat = true;
+                    continue;
+                }
+                let score = (
+                    2 - usize::from(before) - usize::from(after),
+                    self.at(i).abs_diff(seam) as i64 + next.at(j).abs_diff(seam) as i64,
+                    gap,
+                );
+                if best.is_none_or(|(current, _, _)| score < current) {
+                    best = Some((score, i, j));
+                }
+            }
+        }
+        if let Some((_, i, j)) = best {
+            let end = i.min(self.before_end(self.owned_end));
+            let commit = self.commit(end);
+            next.start = j;
+            return Ok((commit, next));
+        }
+        if quiet_boundary || (near_left.is_empty() && near_right.is_empty()) {
+            let end = self.before_end(seam);
+            let commit = self.commit(end);
+            next.start = next.before_end(seam);
+            return Ok((commit, next));
+        }
+        let _ = ambiguous_repeat;
+        let commit = self.finish();
+        let skip = BoundarySkip {
+            start_frame: next.owned_start.max(0) as u64,
+            end_frame: next.owned_end.max(0) as u64,
+        };
+        Err((commit, skip))
+    }
+
+    pub fn finish(&self) -> BoundaryCommit {
+        let end = self.before_end(self.owned_end);
+        self.commit(end)
+    }
+}
+
 fn identity(text: &str) -> String {
     text.chars()
         .filter(|character| character.is_alphanumeric())

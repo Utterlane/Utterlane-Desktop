@@ -155,6 +155,163 @@ impl<'a> Surface<'a> {
 }
 
 #[test]
+fn general_live_join_radio_activates_with_space_and_stays_disabled_when_read_only() {
+    use crate::preferences::{self, Section};
+    use utterlane_controller::service::Update;
+    use utterlane_controller::service::capture_preferences::{
+        CapturePreference, CapturePreferences,
+    };
+    use utterlane_desktop::settings::LiveJoinMode;
+
+    let mut preferences = preferences::Preferences::default();
+    preferences.show(Section::General);
+    preferences.observe(&Update::Options {
+        writable: true,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    preferences.observe(&Update::CapturePreferences(CapturePreferences::default()));
+    {
+        let mut surface = Surface::at_size(
+            preferences.view().map(Message::Preferences),
+            Size::new(800., 900.),
+        );
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus(preferences::LIVE_JOIN_BOUNDARY_SAFE_ID.into()),
+        ));
+        assert!(matches!(
+            surface.press(Named::Enter, false).as_slice(),
+            [Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::DesktopBoundarySafe
+                ))
+            ))]
+        ));
+        surface.focus(operation::scope(
+            iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+            operation::focusable::focus(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID.into()),
+        ));
+        assert!(surface.press(Named::Space, true).is_empty());
+        assert!(matches!(
+            surface.press(Named::Space, false).as_slice(),
+            [Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::MobileTimestamp
+                ))
+            ))]
+        ));
+    }
+
+    preferences.observe(&Update::Options {
+        writable: false,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    let mut read_only = Surface::at_size(
+        preferences.view().map(Message::Preferences),
+        Size::new(800., 900.),
+    );
+    read_only.focus(operation::scope(
+        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+        operation::focusable::focus(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID.into()),
+    ));
+    assert!(read_only.press(Named::Space, false).is_empty());
+}
+
+#[test]
+fn general_live_join_radio_activates_with_pointer_and_blocks_pointer_when_read_only() {
+    use crate::preferences::{self, Section};
+    use utterlane_controller::service::Update;
+    use utterlane_controller::service::capture_preferences::{
+        CapturePreference, CapturePreferences,
+    };
+    use utterlane_desktop::settings::LiveJoinMode;
+
+    let mut preferences = preferences::Preferences::default();
+    preferences.show(Section::General);
+    preferences.observe(&Update::Options {
+        writable: true,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    preferences.observe(&Update::CapturePreferences(CapturePreferences::default()));
+    let (boundary_bounds, mobile_bounds) = {
+        let mut surface = Surface::at_size(
+            preferences.view().map(Message::Preferences),
+            Size::new(1200., 4000.),
+        );
+        let boundary = surface.bounds_of(preferences::LIVE_JOIN_BOUNDARY_SAFE_ID);
+        let mobile = surface.bounds_of(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID);
+        let active = surface.click(mobile.center());
+        assert!(active.iter().any(|message| matches!(
+            message,
+            Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::MobileTimestamp
+                ))
+            ))
+        )), "pointer activation must request Mobile-style join: {active:?}");
+        let active = surface.click(boundary.center());
+        assert!(active.iter().any(|message| matches!(
+            message,
+            Message::Preferences(preferences::Message::Routes(
+                preferences::RouteMessage::Change(CapturePreference::LiveJoinMode(
+                    LiveJoinMode::DesktopBoundarySafe
+                ))
+            ))
+        )), "pointer activation must request Boundary-safe join: {active:?}");
+        (boundary, mobile)
+    };
+
+    preferences.observe(&Update::Options {
+        writable: false,
+        history: true,
+        job_store: true,
+        engine: None,
+        model: None,
+        mic: None,
+        vocabulary: Vec::new(),
+    });
+    let mut read_only = Surface::at_size(
+        preferences.view().map(Message::Preferences),
+        Size::new(1200., 4000.),
+    );
+    assert!(
+        read_only.click(boundary_bounds.center()).is_empty(),
+        "a read-only Boundary-safe radio must ignore pointer activation"
+    );
+    assert!(
+        read_only.click(mobile_bounds.center()).is_empty(),
+        "a read-only Mobile-style radio must ignore pointer activation"
+    );
+    let mut keyboard = Surface::at_size(
+        preferences.view().map(Message::Preferences),
+        Size::new(1200., 4000.),
+    );
+    keyboard.focus(operation::scope(
+        iced::advanced::widget::Id::from(preferences::SETTINGS_FOCUS_SCOPE),
+        operation::focusable::focus(preferences::LIVE_JOIN_MOBILE_TIMESTAMP_ID.into()),
+    ));
+    assert!(
+        keyboard.press(Named::Enter, false).is_empty(),
+        "read-only radios must also ignore Enter activation"
+    );
+}
+
+#[test]
 fn keyboard_pick_list_changes_only_on_a_deliberate_arrow_press() {
     use crate::workspace;
     use utterlane_controller::service::capture_preferences::CapturePreference;

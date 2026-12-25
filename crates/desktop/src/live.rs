@@ -9,6 +9,7 @@
 
 use crate::{
     live_speakers::{SpeakerFeed, SpeakerWord},
+    settings::LiveJoinMode,
     transcription::{
         backend::{CrispBackend, decode_window},
         corrections::StreamingCorrections,
@@ -222,6 +223,20 @@ impl LiveMonitor {
             status.error = Some(error);
         });
     }
+
+    pub(crate) fn skipped(&self, start_frame: u64, end_frame: u64) {
+        let end_frame = end_frame.max(start_frame);
+        self.update(|status| {
+            status.skipped_frames = status
+                .skipped_frames
+                .saturating_add(end_frame.saturating_sub(start_frame));
+            status.last_skipped = Some(SkippedRange {
+                start_frame,
+                end_frame,
+                reason: "Boundary join disagreement; skipped this window without replay.",
+            });
+        });
+    }
 }
 
 pub(crate) struct LiveCapture {
@@ -231,6 +246,7 @@ pub(crate) struct LiveCapture {
     done_rx: Option<Receiver<Result<(), String>>>,
     worker: Option<JoinHandle<()>>,
     cancellation: Cancellation,
+    join_mode: LiveJoinMode,
     started: bool,
     fixture: bool,
 }
@@ -244,8 +260,15 @@ impl LiveCapture {
             done_rx: None,
             worker: None,
             cancellation: Cancellation::default(),
+            join_mode: LiveJoinMode::default(),
             started: false,
             fixture: false,
+        }
+    }
+
+    pub(crate) fn set_join_mode(&mut self, mode: LiveJoinMode) {
+        if !self.started {
+            self.join_mode = mode;
         }
     }
 
@@ -272,6 +295,7 @@ impl LiveCapture {
         self.committed_rx = Some(segment_rx);
         self.done_rx = Some(done_rx);
         let selection = self.selection.clone();
+        let join_mode = self.join_mode;
         let monitor = self.monitor.clone();
         let cancellation = self.cancellation.clone();
         let worker_monitor = monitor.clone();
@@ -284,6 +308,7 @@ impl LiveCapture {
                     &cancellation,
                     follower,
                     format,
+                    join_mode,
                     segment_tx,
                 );
                 if let Err(error) = &result
@@ -386,6 +411,7 @@ fn run_worker(
     cancellation: &Cancellation,
     mut follower: PcmFollower,
     format: InputFormat,
+    join_mode: LiveJoinMode,
     segment_tx: Sender<CommittedSegment>,
 ) -> Result<(), String> {
     monitor.phase(LivePhase::Preparing, true);
@@ -399,6 +425,7 @@ fn run_worker(
     let corrections = StreamingCorrections::empty();
     let decode_options = options.clone();
     let processed_monitor = monitor.clone();
+    let skipped_monitor = monitor.clone();
     let session = TranscriptionSession::new(
         options,
         corrections,
@@ -411,6 +438,10 @@ fn run_worker(
             Ok(())
         },
     )?
+    .with_join_mode(join_mode)
+    .with_skipped_observer(move |start, end| {
+        skipped_monitor.skipped(start, end);
+    })
     .with_processed_observer(move |frames, elapsed_ms| {
         let window_frames = frames.saturating_sub(
             processed_monitor
@@ -543,3 +574,43 @@ pub(crate) fn speaker_words_for_segment(words: &[Word]) -> Vec<SpeakerWord> {
 
 #[allow(dead_code)]
 fn _keep_speaker_feed(_: &SpeakerFeed) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn selection() -> EngineSelection {
+        EngineSelection {
+            executable: PathBuf::from("unused-engine"),
+            model: PathBuf::from("unused-model.gguf"),
+            language: None,
+            resources: Default::default(),
+        }
+    }
+
+    #[test]
+    fn live_join_mode_is_snapshotted_before_worker_start() {
+        let mut capture = LiveCapture::new(selection());
+        assert_eq!(capture.join_mode, LiveJoinMode::DesktopBoundarySafe);
+        capture.set_join_mode(LiveJoinMode::MobileTimestamp);
+        assert_eq!(capture.join_mode, LiveJoinMode::MobileTimestamp);
+        capture.started = true;
+        capture.set_join_mode(LiveJoinMode::DesktopBoundarySafe);
+        assert_eq!(
+            capture.join_mode,
+            LiveJoinMode::MobileTimestamp,
+            "an active worker keeps the mode chosen at startup"
+        );
+    }
+
+    #[test]
+    fn skipped_boundary_window_warns_without_authorizing_replay() {
+        let monitor = LiveMonitor::new();
+        monitor.skipped(160, 320);
+        assert_eq!(monitor.snapshot().skipped_frames, 160);
+        let warning = monitor.warning().expect("skipped boundary must warn");
+        assert!(warning.contains("skipped 160 audio frames"), "{warning}");
+        assert!(warning.contains("without replaying saved audio"), "{warning}");
+    }
+}

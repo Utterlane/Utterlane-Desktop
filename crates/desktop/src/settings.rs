@@ -27,6 +27,21 @@ impl DecodeResources {
     }
 }
 
+/// How adjacent live streaming windows own boundary words. Desktop's strict
+/// shared-word agreement is the default; Mobile-style follows Mobile's
+/// standard bounded-window seam reconciliation as an opt-in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveJoinMode {
+    #[default]
+    DesktopBoundarySafe,
+    MobileTimestamp,
+}
+
+impl LiveJoinMode {
+    pub const OPTIONS: [Self; 2] = [Self::DesktopBoundarySafe, Self::MobileTimestamp];
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DiscardKey {
     Off,
@@ -101,6 +116,9 @@ pub struct Settings {
     pub stream_typing: bool,
     pub background_jobs: u8,
     pub decoder_resources: DecodeResources,
+    /// Timed live window boundary ownership. Legacy files default to Desktop boundary-safe; active takes keep the snapshot chosen at Start.
+    #[serde(default)]
+    pub live_join_mode: LiveJoinMode,
     pub discard_key: DiscardKey,
     /// Preserve the original setting name and existing users' transcript opt-out.
     pub keep_history: bool,
@@ -144,6 +162,7 @@ impl Default for Settings {
             stream_typing: false,
             background_jobs: 1,
             decoder_resources: DecodeResources::default(),
+            live_join_mode: LiveJoinMode::default(),
             discard_key: DiscardKey::default(),
             keep_history: true,
             text_retention: default_text_retention(),
@@ -306,10 +325,28 @@ mod tests {
         .unwrap();
         let saved = serde_json::to_value(&legacy).unwrap();
         assert!(saved.get("pre_normalize_live_audio").is_none());
-        assert!(saved.get("live_join_mode").is_none());
+        assert_eq!(saved["live_join_mode"], "mobile_timestamp");
         assert!(saved.get("final_decode").is_none());
         assert!(saved.get("stream_final").is_none());
         assert_eq!(legacy.background_jobs, Settings::default().background_jobs);
+    }
+
+    #[test]
+    fn live_join_mode_defaults_to_desktop_boundary_safe_and_persists_mobile_style() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.live_join_mode, LiveJoinMode::DesktopBoundarySafe);
+        let explicit: Settings =
+            serde_json::from_str(r#"{"live_join_mode":"mobile_timestamp"}"#).unwrap();
+        assert_eq!(explicit.live_join_mode, LiveJoinMode::MobileTimestamp);
+        let saved = serde_json::to_value(Settings {
+            live_join_mode: LiveJoinMode::MobileTimestamp,
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(saved["live_join_mode"], "mobile_timestamp");
+        let desktop: Settings =
+            serde_json::from_str(r#"{"live_join_mode":"desktop_boundary_safe"}"#).unwrap();
+        assert_eq!(desktop.live_join_mode, LiveJoinMode::DesktopBoundarySafe);
     }
 
     use super::*;

@@ -33,6 +33,8 @@ pub(crate) const SETTINGS_CLOSE_ID: &str = "settings-close";
 pub(crate) const SETTINGS_CONTENT_SCOPE: &str = "settings-content";
 pub(crate) const THEME_PICKER_ID: &str = "settings-theme";
 pub(crate) const PROGRESS_BAR_STYLE_PICKER_ID: &str = "settings-progress-bar-style";
+pub(crate) const LIVE_JOIN_BOUNDARY_SAFE_ID: &str = "live-join-boundary-safe";
+pub(crate) const LIVE_JOIN_MOBILE_TIMESTAMP_ID: &str = "live-join-mobile-timestamp";
 pub(crate) const DIAGNOSTICS_OPEN_ID: &str = "settings-diagnostics-open";
 pub(crate) const MODEL_CONFIRM_SCOPE: &str = "model-confirmation";
 pub(crate) const MODEL_CANCEL_ID: &str = "model-confirmation-cancel";
@@ -468,6 +470,16 @@ impl Preferences {
                     hint("Auto-paste sends the final shortcut dictation to the field focused when transcription finishes."),
                     action("Keyboard shortcuts", Message::Navigate(Section::Hotkeys), true),
                     action("Microphone and audio routes", Message::Navigate(Section::Audio), true)
+                ]
+            ),
+            card(
+                "Live transcription",
+                column![
+                    heading("Window boundary join", 14),
+                    self.live_join_mode_control(),
+                    hint("Boundary-safe join requires neighboring live windows to share a boundary word, or a quiet pause with both decodes clear of the seam, so each word is committed once. A disagreement skips only that disputed window and keeps the committed words."),
+                    hint("Mobile-style fast join follows Utterlane Mobile's bounded-window seam reconciliation around each boundary."),
+                    hint("Both modes finish Stop by decoding only the pending tail once and never replay committed audio. Changes apply to new recordings; a recording in progress keeps the join mode chosen when it started.")
                 ]
             ),
             card(

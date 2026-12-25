@@ -4870,7 +4870,9 @@ impl Service {
                         language: None,
                         resources: Default::default(),
                     });
-                    sink = sink.fixture_with_owned_live(selection);
+                    sink = sink
+                        .fixture_with_owned_live(selection)
+                        .with_live_join_mode(preferences.live_join_mode);
                 }
                 fixture.sink = Some(sink);
             }
@@ -4949,6 +4951,7 @@ impl Service {
             speaker_capture,
             recording::tracks::CaptureBehavior {
                 one_speaker: preferences.one_speaker,
+                live_join_mode: preferences.live_join_mode,
             },
         );
         let mut handle = match handle {

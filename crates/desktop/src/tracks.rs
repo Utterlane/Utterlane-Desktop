@@ -721,6 +721,7 @@ pub struct MultiTrackTake {
 #[derive(Clone, Copy, Default)]
 pub struct CaptureBehavior {
     pub one_speaker: bool,
+    pub live_join_mode: crate::settings::LiveJoinMode,
 }
 
 impl MultiTrackTake {
@@ -742,6 +743,7 @@ impl MultiTrackTake {
             None,
             None,
             None,
+            crate::settings::LiveJoinMode::default(),
         )
     }
 
@@ -826,6 +828,7 @@ impl MultiTrackTake {
             selection,
             live_text,
             speakers,
+            behavior.live_join_mode,
         )
     }
 
@@ -835,6 +838,7 @@ impl MultiTrackTake {
         selection: Option<crate::transcription::EngineSelection>,
         live_text: Option<std::sync::mpsc::Sender<String>>,
         speakers: Option<crate::live_speakers::CaptureSpeakers>,
+        live_join_mode: crate::settings::LiveJoinMode,
     ) -> io::Result<Self> {
         let speakers = std::sync::Mutex::new(speakers);
         let handles = group.open(|index, route, mut timeline| {
@@ -842,6 +846,7 @@ impl MultiTrackTake {
             let selection = if index == 0 { selection.clone() } else { None };
             let mut sink = group.sink(root, index, selection)?;
             if index == 0 {
+                sink = sink.with_live_join_mode(live_join_mode);
                 sink.live_text = live_text.clone();
                 if let Some(speakers) = speakers.lock().unwrap().take() {
                     sink.attach_live_speakers(speakers);

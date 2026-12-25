@@ -549,6 +549,14 @@ impl PcmSink {
         self.live_monitor.clone()
     }
 
+    /// Snapshot the live boundary join policy before capture starts. Active takes keep it.
+    pub fn with_live_join_mode(mut self, mode: crate::settings::LiveJoinMode) -> Self {
+        if let Some(live) = &mut self.live {
+            live.set_join_mode(mode);
+        }
+        self
+    }
+
     #[cfg(feature = "controller-test-fixtures")]
     pub fn fixture_with_owned_live(
         mut self,

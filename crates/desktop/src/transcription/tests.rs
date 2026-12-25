@@ -4,6 +4,7 @@
 //! long-take regressions for the retired Desktop Stop/full-replay failures.
 
 use super::*;
+use crate::settings::LiveJoinMode;
 use crate::transcription::queue::{CallLease, TurnCancel};
 use std::sync::{
     Arc, Mutex,
@@ -1683,4 +1684,218 @@ fn streamed_enqueue_survives_damaged_sidecar_and_keeps_bounded_oversized_warning
     assert!(warning.contains("Live recognition failed"));
     assert!(warning.len() < huge.len());
     assert!(warning.ends_with("… [truncated]"));
+}
+
+fn boundary_window(
+    owned_start: i64,
+    owned_end: i64,
+    start_sample: i64,
+    sample_count: usize,
+    words: &[(&str, i64)],
+) -> crate::transcription::seam::BoundarySafeWindow {
+    let window = AudioWindow {
+        samples: vec![0; sample_count],
+        start_sample,
+        owned_start,
+        owned_end,
+        is_final: false,
+    };
+    let words = words
+        .iter()
+        .map(|(text, start)| Word {
+            text: (*text).to_owned(),
+            start: *start,
+            end: *start + 50,
+            coarse: false,
+        })
+        .collect();
+    crate::transcription::seam::BoundarySafeWindow::new(&window, words)
+}
+
+#[test]
+fn boundary_safe_join_commits_one_shared_word_and_keeps_order() {
+    let left = boundary_window(0, 200, 0, 300, &[(" alpha", 100), (" beta", 190)]);
+    let right = boundary_window(200, 400, 100, 400, &[(" beta", 190), (" gamma", 260)]);
+    let (first, next) = left.join(right, 100, false).expect("shared boundary word");
+    assert_eq!(first.text, "alpha");
+    let second = next.finish();
+    assert_eq!(format!("{} {}", first.text, second.text), "alpha beta gamma");
+    assert_eq!(first.words.len() + second.words.len(), 3);
+}
+
+#[test]
+fn boundary_safe_quiet_fallback_skips_only_the_disputed_window_on_conflict() {
+    let quiet_left = boundary_window(0, 200, 0, 300, &[(" left", 180)]);
+    let quiet_right = boundary_window(200, 400, 100, 400, &[(" right", 220)]);
+    let (first, next) = quiet_left.join(quiet_right, 100, true).expect("quiet boundary");
+    assert_eq!(first.text, "left");
+    assert_eq!(format!("{} {}", first.text, next.finish().text), "left right");
+
+    let loud_left = boundary_window(0, 200, 0, 300, &[(" left", 180)]);
+    let loud_right = boundary_window(200, 400, 100, 400, &[(" right", 220)]);
+    let (committed, skipped) = loud_left
+        .join(loud_right, 100, false)
+        .expect_err("disagreement without quiet proof must not guess");
+    assert_eq!(committed.text, "left");
+    assert_eq!(skipped.start_frame, 200);
+    assert_eq!(skipped.end_frame, 400);
+}
+
+#[test]
+fn boundary_safe_mode_stops_with_one_tail_flush_and_never_replays() {
+    let options = StreamingOptions::default();
+    let sample_rate = 16_000usize;
+    let total_samples = 25 * sample_rate;
+    let audio = vec![1200i16; total_samples];
+    let decoded: Arc<Mutex<Vec<AudioWindow>>> = Arc::new(Mutex::new(Vec::new()));
+    let windows = Arc::clone(&decoded);
+    let mut session = TranscriptionSession::new(
+        options,
+        StreamingCorrections::empty(),
+        move |window| {
+            windows.lock().unwrap().push(window.clone());
+            Ok(WindowDecode::text(format!("w{}", window.owned_start)))
+        },
+        |_| Ok(()),
+    )
+    .unwrap()
+    .with_join_mode(LiveJoinMode::DesktopBoundarySafe);
+    for chunk in audio.chunks(3_200) {
+        session.accept(chunk).unwrap();
+    }
+    let before = decoded.lock().unwrap().len();
+    assert!(before >= 1);
+    let last_live_end = decoded.lock().unwrap().last().unwrap().owned_end;
+    session.finish().unwrap();
+    let windows = decoded.lock().unwrap();
+    assert_eq!(windows.len(), before + 1, "Stop decodes only the pending tail once");
+    let tail = windows.last().unwrap();
+    assert_eq!(tail.owned_start, last_live_end);
+    assert_eq!(tail.owned_end, total_samples as i64);
+    assert!(tail.is_final);
+    assert_eq!(windows.iter().filter(|w| w.owned_start == 0).count(), 1);
+    drop(windows);
+    session.finish().unwrap();
+    session.close();
+    assert_eq!(decoded.lock().unwrap().len(), before + 1);
+}
+
+#[test]
+fn boundary_safe_decode_error_preserves_the_pending_prefix_without_retry() {
+    let options = StreamingOptions::default();
+    let sample_rate = 16_000usize;
+    let audio = vec![1200i16; 25 * sample_rate];
+    let calls: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let committed: Arc<Mutex<Vec<CommittedSegment>>> = Arc::new(Mutex::new(Vec::new()));
+    let call_log = Arc::clone(&calls);
+    let segments = Arc::clone(&committed);
+    let mut session = TranscriptionSession::new(
+        options,
+        StreamingCorrections::empty(),
+        move |window| {
+            let mut calls = call_log.lock().unwrap();
+            calls.push((window.owned_start, window.owned_end));
+            if calls.len() == 2 {
+                return Err("synthetic boundary decode failure".into());
+            }
+            Ok(WindowDecode {
+                text: None,
+                candidates: Some(vec![Word {
+                    text: format!(" w{}", window.owned_start),
+                    start: window.owned_start + 1,
+                    end: window.owned_start + 1600,
+                    coarse: false,
+                }]),
+            })
+        },
+        move |segment| {
+            segments.lock().unwrap().push(segment);
+            Ok(())
+        },
+    )
+    .unwrap()
+    .with_join_mode(LiveJoinMode::DesktopBoundarySafe);
+    let mut failed = None;
+    for chunk in audio.chunks(3_200) {
+        if let Err(error) = session.accept(chunk) {
+            failed = Some(error);
+            break;
+        }
+    }
+    assert!(failed.unwrap().to_string().contains("synthetic boundary decode failure"));
+    assert_eq!(committed.lock().unwrap().len(), 1, "the already decoded prefix is committed before failing");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert_eq!(calls.lock().unwrap().iter().filter(|(start, _)| *start == 0).count(), 1);
+    assert!(session.finish().is_err());
+    assert_eq!(calls.lock().unwrap().len(), 2, "failure never retries or replays");
+}
+
+#[test]
+fn boundary_safe_conflict_skips_only_the_disputed_window_and_continues_without_replay() {
+    let mut opts = StreamingOptions::default();
+    opts.sample_rate = 100;
+    opts.window_seconds = 2.0;
+    opts.min_seconds = 1.0;
+    opts.left_context_seconds = 0.5;
+    opts.right_context_seconds = 0.5;
+    opts.silence_duration_ms = 100;
+    let audio = vec![1200i16; 500];
+    let calls: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let committed: Arc<Mutex<Vec<CommittedSegment>>> = Arc::new(Mutex::new(Vec::new()));
+    let skipped: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let call_log = Arc::clone(&calls);
+    let segments = Arc::clone(&committed);
+    let skips = Arc::clone(&skipped);
+    let mut session = TranscriptionSession::new(
+        opts,
+        StreamingCorrections::empty(),
+        move |window| {
+            call_log
+                .lock()
+                .unwrap()
+                .push((window.owned_start, window.owned_end));
+            let word = match window.owned_start {
+                0 => (" alpha", 180),
+                200 => (" beta", 220),
+                _ => (" gamma", 420),
+            };
+            Ok(WindowDecode {
+                text: None,
+                candidates: Some(vec![Word {
+                    text: word.0.to_owned(),
+                    start: word.1,
+                    end: word.1 + 10,
+                    coarse: false,
+                }]),
+            })
+        },
+        move |segment| {
+            segments.lock().unwrap().push(segment);
+            Ok(())
+        },
+    )
+    .unwrap()
+    .with_join_mode(LiveJoinMode::DesktopBoundarySafe)
+    .with_skipped_observer(move |start, end| skips.lock().unwrap().push((start, end)));
+    for chunk in audio.chunks(17) {
+        session.accept(chunk).unwrap();
+    }
+    session.finish().unwrap();
+    assert_eq!(
+        calls.lock().unwrap().iter().map(|&(s, e)| (s, e)).collect::<Vec<_>>(),
+        vec![(0, 200), (200, 400), (400, 500)]
+    );
+    assert_eq!(&*skipped.lock().unwrap(), &[(200, 400)]);
+    let texts: Vec<_> = committed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|segment| segment.text.clone())
+        .collect();
+    assert_eq!(texts, vec!["alpha".to_owned(), "gamma".to_owned()]);
+    assert_eq!(
+        calls.lock().unwrap().iter().filter(|(start, _)| *start == 0).count(),
+        1,
+        "a disputed seam never restarts the take"
+    );
 }

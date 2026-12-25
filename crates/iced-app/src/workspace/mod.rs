@@ -31,7 +31,7 @@ pub(crate) use transcript::LIVE_SCROLL;
 
 pub use chrome::shell;
 pub(crate) use controls::{
-    action_button, covered, focusable_tooltip, keyboard_choice, keyboard_pick_list,
+    action_button, covered, keyboard_choice, keyboard_pick_list,
     keyboard_toggle, message_menu_panel, named_action_button, named_keyboard_choice,
     named_keyboard_pick_list, named_keyboard_radio, standard_button, standard_button_widget,
 };
