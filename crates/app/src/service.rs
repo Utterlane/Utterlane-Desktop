@@ -154,7 +154,7 @@ pub enum Request {
     HourlyReminders(bool),
     RecheckJob(String),
     CapturePreference(capture_preferences::CapturePreference),
-    RetentionPolicy(RetentionPolicy),
+    RetentionPolicy { policy: RetentionPolicy, revision: u64 },
     SpeakerModel(Option<PathBuf>),
     #[cfg(any(test, feature = "workspace-ui"))]
     LabelSpeakers(String),
@@ -373,6 +373,7 @@ pub enum Update {
     HourlyReminder(u64),
     CapturePreferences(capture_preferences::CapturePreferences),
     RetentionPolicy(RetentionPolicy),
+    RetentionPolicySaved { revision: u64, result: Result<RetentionPolicy, String> },
     HomeFinal {
         id: String,
         text: String,
@@ -5773,7 +5774,7 @@ impl Service {
                 }
             }
             Request::CapturePreference(change) => self.set_capture_preference(change)?,
-            Request::RetentionPolicy(policy) => {
+            Request::RetentionPolicy { policy, revision } => {
                 let mut next = self.settings.clone();
                 next.keep_history = policy.text.is_some();
                 next.keep_audio = policy.audio.is_some();
@@ -5787,8 +5788,16 @@ impl Service {
                 next.import_max_seconds = policy.import_max_seconds;
                 next.import_max_mb = policy.import_max_mb;
                 // Settings::save validates both numeric limits before replacing the existing file.
-                self.save(next)?;
-                self.refresh_inputs()?;
+                match self.save(next) {
+                    Ok(()) => {
+                        self.send(Update::RetentionPolicySaved { revision, result: Ok(policy) });
+                        self.refresh_inputs()?;
+                    }
+                    Err(error) => self.send(Update::RetentionPolicySaved {
+                        revision,
+                        result: Err(error.to_string()),
+                    }),
+                }
             }
             Request::Stop => self.request_stop()?,
             #[cfg(all(target_os = "linux", feature = "workspace-ui"))]

@@ -737,6 +737,14 @@ impl Preferences {
             Update::RetentionPolicy(policy) if self.writable == Some(true) => {
                 self.retention.observe(*policy)
             }
+            Update::RetentionPolicySaved { revision, result } => match result {
+                Ok(policy) => self.retention.saved(*revision, *policy),
+                Err(error) => {
+                    if self.retention.failed(*revision) {
+                        self.error = Some(error.clone());
+                    }
+                }
+            },
             Update::CapturePreferences(value) => self.routes.observe(value),
             Update::Options {
                 writable,
@@ -900,18 +908,16 @@ impl Preferences {
                 });
             }
             Message::Routes(msg) => return self.apply_routes(msg),
-            Message::Retention(RetentionMessage::Revert) => self.retention.revert(),
-            Message::Retention(RetentionMessage::Save) => {
-                self.require_write()?;
-                let policy = self.retention.submit()?;
-                return Ok(Effect::Request(Request::RetentionPolicy(policy)));
-            }
             Message::Retention(edit) => {
                 self.require_write()?;
                 if self.retention.confirmed.is_none() {
                     return Err(invalid("Waiting for the current retention policy."));
                 }
                 self.retention.edit(edit);
+                return match self.retention.request()? {
+                    Some((revision, policy)) => Ok(Effect::Request(Request::RetentionPolicy { policy, revision })),
+                    None => Ok(Effect::None),
+                };
             }
             Message::Navigate(section) => {
                 let changed = self.section != section

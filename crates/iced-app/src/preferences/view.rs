@@ -1161,9 +1161,16 @@ impl Preferences {
         );
         let compress_shown = editor.effective_compress();
         let edit_compression = editor.compression_editable(writable);
+        let saving = if !editor.dirty {
+            ""
+        } else if editor.saving() {
+            " · Saving changes…"
+        } else {
+            " · Not saved"
+        };
         column![
             card("History retention", column![
-                hint(format!("Saved policy · Text: {} · Audio: {audio_description}", summarize(saved.text))),
+                hint(format!("Saved policy · Text: {} · Audio: {audio_description}{saving}", summarize(saved.text))),
                 history_asset("Keep transcripts in History", editor.text, editor.text_window, writable, RetentionMessage::Text, RetentionMessage::TextWindow),
                 history_asset("Keep audio from live recordings", editor.audio, editor.audio_window, writable, RetentionMessage::Audio, RetentionMessage::AudioWindow),
                 keyboard_toggle(
@@ -1178,12 +1185,8 @@ impl Preferences {
                     "M4A unavailable in this installation. New recordings use WAV."
                 }),
                 hint("Imported files stay in their original location. Only their transcripts can be added to History."),
-                hint("Text and audio expire independently. Saving these choices does not delete existing History entries.")
+                hint("Changes save automatically. Text and audio expire independently; changing them does not delete existing History entries.")
             ]),
-            row![
-                action("Save retention settings", Message::Retention(RetentionMessage::Save), writable && editor.dirty),
-                action("Revert to saved", Message::Retention(RetentionMessage::Revert), editor.dirty)
-            ].spacing(8).wrap(),
             card("Offline processing", column![
                 hint("Recognition uses a selected local executable and model. Notes go to an external Markdown file only when you choose a destination. A model download requires a separate explicit action.")
             ])

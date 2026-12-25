@@ -1106,6 +1106,29 @@ fn both_retention_switches_off_never_enumerates_or_starts_microphone() {
 }
 
 #[test]
+fn retention_autosave_saves_and_acknowledges_its_revision() {
+    use utterlane_desktop::retention::{AudioFormat, RetentionPolicy, RetentionWindow::{OneDay, SevenDays}};
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::open(dir.path());
+    session.until(|event| matches!(event, Update::Ready));
+    let policy = RetentionPolicy {
+        text: Some(SevenDays),
+        audio: Some(OneDay),
+        audio_format: AudioFormat::M4aAacLc,
+        import_max_seconds: None,
+        import_max_mb: None,
+    };
+    session.tx.send(Request::RetentionPolicy { policy, revision: 7 }).unwrap();
+    session.until(|event| {
+        matches!(
+            event,
+            Update::RetentionPolicySaved { revision: 7, result: Ok(saved) } if saved == policy
+        )
+    });
+    assert_eq!(Settings::load(dir.path()).unwrap().retention_policy(), policy);
+}
+
+#[test]
 fn recovery_first_enqueue_uses_start_consent_even_with_different_current_settings() {
     use utterlane_desktop::retention::RetentionWindow::{OneHour, SevenDays};
     for keep_text in [true, false] {
