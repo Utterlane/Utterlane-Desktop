@@ -284,7 +284,8 @@ impl App {
                 replay: finishing.is_some_and(|take| take.replay()),
                 progress_style: self.prefs.progress_bar_style(),
                 fraction: finishing.and_then(|take| take.fraction_at(now)),
-                eta: finishing.and_then(|take| take.eta_seconds_at(now)),
+                // The simplified post-Stop view reports measured progress only; it does not project an ETA.
+                eta: None,
                 estimate_unavailable: finishing.is_some_and(|take| take.estimate_unavailable_at(now)),
                 estimate_deadline: finishing.and_then(|take| take.stale_deadline(now)),
                 keyboard_wanted: native.keyboard_wanted,
