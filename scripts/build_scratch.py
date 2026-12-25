@@ -241,7 +241,7 @@ class BuildStorage:
             root = path.resolve()
             if root.parent == root.parent.parent:
                 raise Refused(
-                    f"{label} must stay below %TEMP%\\opencode (or the approved project default), "
+                    f"{label} must stay inside an approved temp or project scratch area, "
                     f"not at a filesystem root: {path}"
                 )
         checkouts = [Path(line[len("worktree "):]).resolve()
