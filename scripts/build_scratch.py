@@ -237,6 +237,13 @@ class BuildStorage:
         self.checkout = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
         self.project = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
         self.scratch, self.store = checked_path(scratch), checked_path(store)
+        for label, path in (("scratch", self.scratch), ("store", self.store)):
+            root = path.resolve()
+            if root.parent == root.parent.parent:
+                raise Refused(
+                    f"{label} must stay inside an approved temp or project scratch area, "
+                    f"not at a filesystem root: {path}"
+                )
         checkouts = [Path(line[len("worktree "):]).resolve()
                      for line in git(cwd, "worktree", "list", "--porcelain", "-z").split("\0")
                      if line.startswith("worktree ")]

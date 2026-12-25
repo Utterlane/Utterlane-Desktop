@@ -659,18 +659,35 @@ fn device_refresh_uses_confirmed_audio_or_text_and_ignores_unsaved_consent() {
         import_max_mb: None,
     };
     prefs.observe(&Update::RetentionPolicy(off));
-    prefs
+    let effect = prefs
         .update(Message::Retention(RetentionMessage::Audio(true)), root)
         .unwrap();
-    assert!(
-        prefs.update(Message::RefreshInputs, root).is_err(),
-        "An unsaved edit cannot enable device discovery"
-    );
-    for policy in [
+    let Effect::Request(Request::RetentionPolicy {
+        policy: requested,
+        revision,
+    }) = effect
+    else {
+        panic!("expected an autosave request")
+    };
+    assert_eq!(
+        requested,
         RetentionPolicy {
             audio: Some(OneHour),
             ..off
-        },
+        }
+    );
+    assert!(
+        prefs.update(Message::RefreshInputs, root).is_err(),
+        "An unconfirmed autosave cannot enable device discovery"
+    );
+    prefs.observe(&Update::RetentionPolicy(requested));
+    prefs.observe(&Update::RetentionPolicySaved {
+        revision,
+        result: Ok(requested),
+    });
+    assert!(!prefs.retention.dirty);
+    for policy in [
+        requested,
         RetentionPolicy {
             text: Some(OneHour),
             ..off
@@ -1150,7 +1167,7 @@ fn storage_settings_explain_external_originals_instead_of_offering_copy_limits()
 }
 
 #[test]
-fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request() {
+fn retention_form_waits_for_confirmed_consent_and_autosaves_each_edit() {
     use utterlane_desktop::retention::{RetentionPolicy, RetentionWindow::*};
     let dir = tempdir().unwrap();
     let source = dir.path().join("original.wav");
@@ -1174,30 +1191,61 @@ fn retention_form_waits_for_confirmed_consent_and_emits_only_one_policy_request(
             .is_err()
     );
     prefs.observe(&Update::RetentionPolicy(initial));
-    assert!(matches!(
-        prefs
-            .update(edit(RetentionMessage::Audio(true)), dir.path())
-            .unwrap(),
-        Effect::None
-    ));
-    prefs
-        .update(edit(RetentionMessage::AudioWindow(SixHours)), dir.path())
+    let effect = prefs
+        .update(edit(RetentionMessage::Audio(true)), dir.path())
         .unwrap();
-    let Effect::Request(Request::RetentionPolicy(sent)) = prefs
-        .update(edit(RetentionMessage::Save), dir.path())
-        .unwrap()
+    let Effect::Request(Request::RetentionPolicy {
+        policy: first,
+        revision: first_revision,
+    }) = effect
     else {
-        panic!("expected retention policy request")
+        panic!("expected first retention autosave request")
     };
     assert_eq!(
-        sent,
+        first,
         RetentionPolicy {
-            audio: Some(SixHours),
+            audio: Some(OneHour),
             ..initial
         }
     );
+    prefs.observe(&Update::RetentionPolicy(first));
+    prefs.observe(&Update::RetentionPolicySaved {
+        revision: first_revision,
+        result: Ok(first),
+    });
+    assert!(!prefs.retention.dirty);
+    let effect = prefs
+        .update(edit(RetentionMessage::AudioWindow(SixHours)), dir.path())
+        .unwrap();
+    let Effect::Request(Request::RetentionPolicy {
+        policy: second,
+        revision: second_revision,
+    }) = effect
+    else {
+        panic!("expected second retention autosave request")
+    };
+    assert_ne!(second_revision, first_revision);
+    assert_eq!(
+        second,
+        RetentionPolicy {
+            audio: Some(SixHours),
+            ..first
+        }
+    );
+    prefs.show(Section::Storage);
+    let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
+    assert!(
+        !words
+            .iter()
+            .any(|word| word == "Save retention settings" || word == "Revert to saved"),
+        "retention controls must not require an explicit save: {words:?}"
+    );
+    assert!(
+        words.iter().any(|word| word.contains("Changes save automatically")),
+        "{words:?}"
+    );
     prefs.observe(&Update::Notice("Storage unavailable".into()));
-    assert_eq!(prefs.retention.confirmed, Some(initial));
+    assert_eq!(prefs.retention.confirmed, Some(first));
     assert_eq!(prefs.retention.audio_window, SixHours);
     assert_eq!(fs::read(source).unwrap(), b"fixture original");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -1475,11 +1523,25 @@ fn unavailable_codec_shows_effective_wav_and_disables_compression_toggle() {
         "{words:?}"
     );
     // Saving another retention edit keeps the stored M4A preference for when the codec returns.
-    prefs.retention.edit(RetentionMessage::TextWindow(SixHours));
-    let submitted = prefs.retention.submit().unwrap();
+    let Effect::Request(Request::RetentionPolicy {
+        policy: submitted,
+        revision,
+    }) = prefs
+        .update(
+            Message::Retention(RetentionMessage::TextWindow(SixHours)),
+            Path::new("."),
+        )
+        .unwrap()
+    else {
+        panic!("expected retention autosave request")
+    };
     assert_eq!(submitted.text, Some(SixHours));
     assert_eq!(submitted.audio_format, AudioFormat::M4aAacLc);
     prefs.observe(&Update::RetentionPolicy(submitted));
+    prefs.observe(&Update::RetentionPolicySaved {
+        revision,
+        result: Ok(submitted),
+    });
     assert!(!prefs.retention.dirty);
 
     prefs.observe(&Update::ArchiveCapability(true));
@@ -1540,11 +1602,25 @@ fn explicit_wav_choice_stays_wav_when_codec_is_unavailable() {
         !words.iter().any(|word| word.contains("stored compression choice is kept")),
         "an explicit WAV choice must not be described as stored M4A compression: {words:?}"
     );
-    prefs.retention.edit(RetentionMessage::TextWindow(SixHours));
-    let submitted = prefs.retention.submit().unwrap();
+    let Effect::Request(Request::RetentionPolicy {
+        policy: submitted,
+        revision,
+    }) = prefs
+        .update(
+            Message::Retention(RetentionMessage::TextWindow(SixHours)),
+            Path::new("."),
+        )
+        .unwrap()
+    else {
+        panic!("expected retention autosave request")
+    };
     assert_eq!(submitted.text, Some(SixHours));
     assert_eq!(submitted.audio_format, AudioFormat::Wav);
     prefs.observe(&Update::RetentionPolicy(submitted));
+    prefs.observe(&Update::RetentionPolicySaved {
+        revision,
+        result: Ok(submitted),
+    });
     assert!(!prefs.retention.dirty);
     let words = crate::surfaces::surface_words(prefs.view().map(crate::app::Message::Preferences));
     assert!(

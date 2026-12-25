@@ -25,6 +25,7 @@ fn standalone_hosts_can_still_match_the_public_protocol_exhaustively() {
             | Update::HourlyReminder(_)
             | Update::CapturePreferences(_)
             | Update::RetentionPolicy(_)
+            | Update::RetentionPolicySaved { .. }
             | Update::HomeFinal { .. }
             | Update::HistoryPage { .. }
             | Update::Statistics(_)
