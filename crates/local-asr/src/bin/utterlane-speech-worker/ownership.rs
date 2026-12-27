@@ -36,16 +36,13 @@ pub(super) fn select_with_ends<'a>(
         if word.is_empty() {
             return Err(invalid());
         }
-        let at = cursor + raw[cursor..].find(word).ok_or_else(invalid)?;
-        if raw[cursor..at].chars().any(char::is_alphanumeric) {
-            return Err(invalid());
-        }
+        let word_end = align_word(raw, cursor, word).ok_or_else(invalid)?;
         let end = end.and_then(|time| u64::try_from(time).ok())
             .and_then(|time| time.checked_mul(u64::from(rate)))
             .map(|time| (time / 100).min(u64::from(frames)))
             .filter(|&time| time > start / 100);
         groups.push((cursor, start / 100, end));
-        cursor = at + word.len();
+        cursor = word_end;
     }
     if raw[cursor..].chars().any(char::is_alphanumeric) {
         return Err(invalid());
@@ -67,6 +64,48 @@ pub(super) fn select_with_ends<'a>(
         }
     }
     Ok(result)
+}
+
+/// Locate the native word in the raw transcript while ignoring whitespace
+/// differences inside the word. The library can preserve a separator space
+/// before punctuation in its raw text while grouping the same punctuation
+/// tightly with the preceding word for timing (for example raw `bonjour ?`
+/// versus native word `bonjour?`). Only whitespace may differ: every
+/// non-whitespace character must match in order, and every byte skipped before
+/// the match must be non-alphanumeric so no spoken word can be lost. Returns
+/// the byte offset just past the matched word so the caller can keep raw
+/// separators in the emitted timed text.
+fn align_word(raw: &str, from: usize, word: &str) -> Option<usize> {
+    let wanted: Vec<char> = word
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut gap = from;
+    loop {
+        let mut matched = 0;
+        for (offset, character) in raw[gap..].char_indices() {
+            if character.is_whitespace() {
+                continue;
+            }
+            if character != wanted[matched] {
+                break;
+            }
+            matched += 1;
+            if matched == wanted.len() {
+                return Some(gap + offset + character.len_utf8());
+            }
+        }
+        // Before the word, skipping punctuation or spaces is safe; skipping a
+        // different alphanumeric character could silently drop spoken content.
+        let character = raw[gap..].chars().next()?;
+        if character.is_alphanumeric() {
+            return None;
+        }
+        gap += character.len_utf8();
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +203,75 @@ mod tests {
             }
         }
         assert_eq!(words, ["hola", "mundo", "again", "fin"]);
+    }
+
+    #[test]
+    fn native_words_align_when_the_raw_transcript_spaces_punctuation_apart() {
+        // A French question mark with a leading space in the raw decode
+        // (`va ?`) must not fail alignment against the native word `va?` and
+        // abort a live take with "Incomplete native word timing".
+        let raw = "Bonjour, ça va ? Très bien, merci.";
+        let pieces = [
+            ("Bonjour,", 5, Some(20)),
+            ("ça", 20, Some(30)),
+            ("va?", 30, Some(45)),
+            ("Très", 50, Some(65)),
+            ("bien,", 65, Some(80)),
+            ("merci.", 90, Some(100)),
+        ];
+        let text = select_with_ends(
+            raw,
+            pieces
+                .iter()
+                .map(|&(word, start, end)| (word.as_bytes(), start, end)),
+            16_000,
+            32_000,
+            0..32_000,
+        )
+        .unwrap();
+        assert!(text.contains("4800:7200 5\n va ?"), "{text}");
+        // Every raw byte still belongs to exactly one emitted group and the
+        // original separator spaces are preserved for the transcript pager.
+        let mut rest = text.as_str();
+        let mut rebuilt = String::new();
+        while !rest.is_empty() {
+            let (header, tail) = rest.split_once('\n').unwrap();
+            let length: usize = header.rsplit_once(' ').unwrap().1.parse().unwrap();
+            rebuilt.push_str(&tail[..length]);
+            rest = &tail[length..];
+        }
+        assert_eq!(rebuilt, raw);
+    }
+
+    #[test]
+    fn native_word_alignment_accepts_unicode_spaces_before_punctuation() {
+        let text = select(
+            "Bonjour\u{202f}? oui",
+            [(&b"Bonjour?"[..], 0), (&b"oui"[..], 20)],
+            16_000,
+            32_000,
+            0..32_000,
+        )
+        .unwrap();
+        assert!(text.contains("Bonjour\u{202f}?"), "{text}");
+        assert!(text.ends_with(" oui"), "{text}");
+    }
+
+    #[test]
+    fn whitespace_tolerant_alignment_still_refuses_missing_or_extra_words() {
+        for (raw, pieces) in [
+            ("hola mundo", vec![("hola?", 0)]),
+            ("hola mundo", vec![("mundo", 0)]),
+            ("bonjour ? extra", vec![("bonjour?", 0)]),
+        ] {
+            let pieces = pieces
+                .into_iter()
+                .map(|(word, start)| (word.as_bytes(), start, None));
+            assert!(
+                select_with_ends(raw, pieces, 16_000, 32_000, 0..32_000).is_err(),
+                "unexpected alignment for {raw:?}"
+            );
+        }
     }
 
     #[test]
