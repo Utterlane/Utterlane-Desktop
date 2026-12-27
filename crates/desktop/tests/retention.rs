@@ -772,3 +772,206 @@ fn delete_transcript_marks_a_completed_job_without_a_saved_text_payload() {
     assert!(retention::status(root, id, 2).unwrap().unwrap().completed);
     assert!(!dir.join("text.json").exists());
 }
+
+#[test]
+fn pinned_assets_survive_expiry_and_unpinning_restarts_the_countdown_now() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let id = "take-pinned-assets";
+    job(root, id);
+    let policy = Settings {
+        keep_history: true,
+        keep_audio: true,
+        text_retention: RetentionWindow::OneHour,
+        audio_retention: RetentionWindow::OneHour,
+        audio_format: retention::AudioFormat::Wav,
+        ..Default::default()
+    }
+    .retention_policy();
+    retention::publish_result(root, id, policy, 100, &result()).unwrap();
+    retention::archive_live_track(root, id, 0, 100, |out| out.write_all(b"pinned"))
+        .unwrap();
+    let status = retention::status(root, id, 100).unwrap().unwrap();
+    assert!(status.has_text && status.audio_tracks == [0]);
+    assert!(!status.text_pinned && !status.audio_pinned);
+    assert_eq!(status.next_expiry, Some(3700));
+
+    retention::set_text_pinned(root, id, true, 200).unwrap();
+    retention::set_audio_pinned(root, id, true, 200).unwrap();
+    let status = retention::status(root, id, 5000).unwrap().unwrap();
+    assert!(status.has_text && status.text_pinned && status.audio_pinned);
+    assert_eq!(status.audio_tracks, [0]);
+    assert_eq!(status.next_expiry, None);
+    retention::expire(root, id, 5000).unwrap();
+    assert_eq!(retention::read_text(root, id, 5000).unwrap(), Some(result()));
+    assert!(
+        retention::open_audio(root, id, 0, 5000)
+            .unwrap()
+            .is_some()
+    );
+
+    // A repeated pin is idempotent; unpinning after the old deadline creates a fresh one-hour countdown.
+    retention::set_text_pinned(root, id, true, 5000).unwrap();
+    retention::set_audio_pinned(root, id, true, 5000).unwrap();
+    let unpinned_at = 10_000;
+    retention::set_text_pinned(root, id, false, unpinned_at).unwrap();
+    retention::set_audio_pinned(root, id, false, unpinned_at).unwrap();
+    let status = retention::status(root, id, unpinned_at).unwrap().unwrap();
+    assert!(!status.text_pinned && !status.audio_pinned);
+    assert_eq!(status.next_expiry, Some(unpinned_at + 3600));
+    retention::expire(root, id, unpinned_at + 3599).unwrap();
+    assert_eq!(
+        retention::read_text(root, id, unpinned_at + 3599).unwrap(),
+        Some(result())
+    );
+    assert!(
+        retention::open_audio(root, id, 0, unpinned_at + 3599)
+            .unwrap()
+            .is_some()
+    );
+    retention::expire(root, id, unpinned_at + 3600).unwrap();
+    assert_eq!(retention::read_text(root, id, unpinned_at + 3600).unwrap(), None);
+    let status = retention::status(root, id, unpinned_at + 3600).unwrap().unwrap();
+    assert!(!status.has_text && status.audio_tracks.is_empty());
+    assert_eq!(status.next_expiry, None);
+}
+
+#[test]
+fn explicit_audio_deletion_overrides_its_pin_and_keeps_the_transcript_pinned() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let id = "take-delete-pinned-audio";
+    let dir = job(root, id);
+    let policy = Settings {
+        keep_history: true,
+        keep_audio: true,
+        text_retention: RetentionWindow::OneHour,
+        audio_retention: RetentionWindow::OneHour,
+        audio_format: retention::AudioFormat::Wav,
+        ..Default::default()
+    }
+    .retention_policy();
+    retention::publish_result(root, id, policy, 100, &result()).unwrap();
+    retention::archive_live_track(root, id, 0, 100, |out| out.write_all(b"audio"))
+        .unwrap();
+    retention::set_text_pinned(root, id, true, 101).unwrap();
+    retention::set_audio_pinned(root, id, true, 101).unwrap();
+
+    retention::delete_audio(root, id).unwrap();
+    assert!(retention::delete_audio(root, id).is_err());
+    assert!(!dir.join("retention-v1/track-0.wav").exists());
+    assert!(dir.join("retention-v1/audio-expired").is_file());
+    let status = retention::status(root, id, 102).unwrap().unwrap();
+    assert!(status.has_text && status.text_pinned);
+    assert!(status.audio_tracks.is_empty() && !status.audio_pinned);
+    assert_eq!(status.next_expiry, None);
+    retention::expire(root, id, u64::MAX).unwrap();
+    assert_eq!(retention::read_text(root, id, u64::MAX).unwrap(), Some(result()));
+    assert!(
+        retention::open_audio(root, id, 0, u64::MAX)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn audio_deletion_resumes_an_interrupted_expired_cleanup() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let id = "take-resume-audio-delete";
+    let dir = job(root, id);
+    let policy = Settings {
+        keep_history: true,
+        keep_audio: true,
+        text_retention: RetentionWindow::OneHour,
+        audio_retention: RetentionWindow::OneHour,
+        audio_format: retention::AudioFormat::Wav,
+        ..Default::default()
+    }
+    .retention_policy();
+    retention::publish_result(root, id, policy, 100, &result()).unwrap();
+    retention::archive_live_track(root, id, 0, 100, |out| out.write_all(b"audio"))
+        .unwrap();
+    let track = dir.join("retention-v1/track-0.wav");
+    // An interrupted cleanup can leave the authorization marker beside the file.
+    fs::write(dir.join("retention-v1/audio-expired"), b"").unwrap();
+    assert!(track.is_file());
+    retention::delete_audio(root, id).unwrap();
+    assert!(!track.exists());
+    assert!(retention::delete_audio(root, id).is_err());
+    let status = retention::status(root, id, 101).unwrap().unwrap();
+    assert!(status.audio_tracks.is_empty() && status.has_text);
+}
+
+#[cfg(windows)]
+#[test]
+fn audio_deletion_waits_for_a_closing_playback_handle() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let id = "take-closing-playback";
+    let dir = job(root, id);
+    let policy = Settings {
+        keep_history: true,
+        keep_audio: true,
+        text_retention: RetentionWindow::OneHour,
+        audio_retention: RetentionWindow::OneHour,
+        audio_format: retention::AudioFormat::Wav,
+        ..Default::default()
+    }
+    .retention_policy();
+    retention::publish_result(root, id, policy, 100, &result()).unwrap();
+    retention::archive_live_track(root, id, 0, 100, |out| out.write_all(b"audio"))
+        .unwrap();
+    let track = dir.join("retention-v1/track-0.wav");
+    // Share reads and writes but deny delete, like a playback file awaiting worker cleanup.
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(&track)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(handle);
+    });
+    retention::delete_audio(root, id).unwrap();
+    release.join().unwrap();
+    assert!(!track.exists());
+    let status = retention::status(root, id, 101).unwrap().unwrap();
+    assert!(status.audio_tracks.is_empty() && status.has_text);
+}
+
+#[test]
+fn assets_that_were_not_retained_cannot_be_pinned() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let text_only = "take-text-only";
+    job(root, text_only);
+    let policy = Settings {
+        keep_history: true,
+        keep_audio: false,
+        text_retention: RetentionWindow::OneHour,
+        ..Default::default()
+    }
+    .retention_policy();
+    retention::publish_result(root, text_only, policy, 10, &result()).unwrap();
+    assert!(retention::set_audio_pinned(root, text_only, true, 11).is_err());
+    assert!(retention::delete_audio(root, text_only).is_err());
+    assert!(retention::set_text_pinned(root, text_only, true, 11).is_ok());
+
+    let audio_only = "take-audio-only";
+    job(root, audio_only);
+    let policy = Settings {
+        keep_history: false,
+        keep_audio: true,
+        audio_retention: RetentionWindow::OneHour,
+        audio_format: retention::AudioFormat::Wav,
+        ..Default::default()
+    }
+    .retention_policy();
+    retention::publish_result(root, audio_only, policy, 10, &result()).unwrap();
+    retention::archive_live_track(root, audio_only, 0, 10, |out| out.write_all(b"only"))
+        .unwrap();
+    assert!(retention::set_text_pinned(root, audio_only, true, 11).is_err());
+    assert!(retention::set_audio_pinned(root, audio_only, true, 11).is_ok());
+}

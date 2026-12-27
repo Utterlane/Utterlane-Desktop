@@ -1,4 +1,5 @@
 use super::*;
+use utterlane_controller::service::HistoryDeleteScope;
 use iced::advanced::{
     Layout, Shell, clipboard, layout, mouse,
     widget::{Operation, Tree, operation},
@@ -440,22 +441,63 @@ fn active_import_time_states_distinguish_estimate_unavailable_and_yielding() {
 
 #[test]
 fn delete_confirmation_wraps_through_its_actions_only() {
-    let mut view = Surface::new(library::delete_confirmation("selected-take"));
+    use crate::app::{DeleteDialog, DeleteDialogStage};
+    let dialog = DeleteDialog {
+        id: "selected-take".into(),
+        transcript_id: "selected-take".into(),
+        transcript_count: 1,
+        choices: vec![HistoryDeleteScope::Transcript],
+        stage: DeleteDialogStage::Confirm(HistoryDeleteScope::Transcript),
+    };
+    let mut view = Surface::new(library::delete_confirmation(&dialog));
     view.focus(operation::scope(
         DELETE_SCOPE.into(),
         operation::focusable::focus(DELETE_KEEP.into()),
     ));
     assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::CancelDeleteTranscript]));
     view.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
-    assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::DeleteTranscript(id)] if id == "selected-take"));
+    assert!(matches!(
+        view.press(Named::Enter, false).as_slice(),
+        [Message::DeleteHistory { id, transcript_id, scope: HistoryDeleteScope::Transcript }]
+            if id == "selected-take" && transcript_id == "selected-take"
+    ));
     view.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
     assert!(matches!(view.press(Named::Enter, false).as_slice(), [Message::CancelDeleteTranscript]));
+
+    let choices = DeleteDialog {
+        id: "selected-take".into(),
+        transcript_id: "version-2".into(),
+        transcript_count: 2,
+        choices: vec![HistoryDeleteScope::Audio, HistoryDeleteScope::Transcript],
+        stage: DeleteDialogStage::Choices,
+    };
+    let mut picker = Surface::new(library::delete_confirmation(&choices));
+    picker.focus(operation::focusable::focus("delete-choice-audio".into()));
+    assert!(matches!(
+        picker.press(Named::Enter, false).as_slice(),
+        [Message::ChooseDeleteScope(HistoryDeleteScope::Audio)]
+    ));
+    picker.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
+    assert!(matches!(
+        picker.press(Named::Enter, false).as_slice(),
+        [Message::ChooseDeleteScope(HistoryDeleteScope::Transcript)]
+    ));
+    picker.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
+    assert!(matches!(picker.press(Named::Enter, false).as_slice(), [Message::CancelDeleteTranscript]));
 }
 
 #[test]
 fn earlier_dismissal_wins_over_activation_in_one_widget_batch() {
+    use crate::app::{DeleteDialog, DeleteDialogStage};
     let id = iced::window::Id::unique();
-    let mut delete = Surface::new(ordered_dialog(library::delete_confirmation("selected"), id, true, false));
+    let dialog = DeleteDialog {
+        id: "selected".into(),
+        transcript_id: "selected".into(),
+        transcript_count: 1,
+        choices: vec![HistoryDeleteScope::Transcript],
+        stage: DeleteDialogStage::Confirm(HistoryDeleteScope::Transcript),
+    };
+    let mut delete = Surface::new(ordered_dialog(library::delete_confirmation(&dialog), id, true, false));
     delete.focus(operation::focusable::focus(DELETE_KEEP.into()));
     delete.focus(crate::workspace::cycle_operation(DELETE_SCOPE, false));
     assert!(matches!(delete.press(Named::Escape, false).as_slice(), [Message::Escape(window, _)] if *window == id));

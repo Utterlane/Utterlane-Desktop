@@ -101,6 +101,8 @@ pub struct Job {
     /// Existing persisted intent for a fresh recognition requested by the relabel action.
     pub import_speaker_model: Option<PathBuf>,
     pub one_speaker: bool,
+    /// Root recording job ID for an explicit re-transcription transcript version.
+    pub audio_parent: Option<String>,
 }
 
 /// Optional import speaker labels from verified accepted-word timing; no fresh speech pass is scheduled here.
@@ -134,6 +136,10 @@ struct Manifest {
     relabel_parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relabel_audio: Option<super::relabel::RelabelAudio>,
+    /// Present only on a transcript version produced by explicit re-transcription.
+    /// The value names the root recording job whose audio or original file was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_timing: Option<RecordedTiming>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1464,6 +1470,7 @@ impl JobStore {
                 speaker_request_generation: 0,
                 relabel_parent: None,
                 relabel_audio: None,
+                audio_parent: None,
                 source: JobSource::File(original.path),
                 selection: selection.clone(),
                 retention,
@@ -1584,6 +1591,7 @@ impl JobStore {
             speaker_request_generation: 0,
             relabel_parent: None,
             relabel_audio: None,
+            audio_parent: None,
             streamed_live,
             capture_warning,
         };
@@ -1763,6 +1771,7 @@ impl JobStore {
                 import_duration: manifest.import_duration,
                 import_speaker_model: manifest.relabel_speaker_model,
                 one_speaker: manifest.one_speaker,
+                audio_parent: manifest.audio_parent,
             },
             result,
         ))
@@ -1813,6 +1822,27 @@ impl JobStore {
         }
         retention::delete_transcript(&self.root, id)?;
         Ok(())
+    }
+
+    /// Pin or unpin the retained transcript using its recorded retention window for any fresh unpin countdown.
+    pub fn set_text_pinned(&self, id: &str, pinned: bool, now: u64) -> io::Result<()> {
+        let dir = self.directory(id)?;
+        let _worker = lock_job(&dir)?;
+        retention::set_text_pinned(&self.root, id, pinned, now)
+    }
+
+    /// Pin or unpin retained live audio tracks without affecting the transcript or original import.
+    pub fn set_audio_pinned(&self, id: &str, pinned: bool, now: u64) -> io::Result<()> {
+        let dir = self.directory(id)?;
+        let _worker = lock_job(&dir)?;
+        retention::set_audio_pinned(&self.root, id, pinned, now)
+    }
+
+    /// Explicitly delete retained audio while keeping the transcript and any external import.
+    pub fn delete_audio(&self, id: &str) -> io::Result<()> {
+        let dir = self.directory(id)?;
+        let _worker = lock_job(&dir)?;
+        retention::delete_audio(&self.root, id)
     }
 
     pub fn set_import_cancelled(&self, id: &str, cancelled: bool) -> io::Result<Job> {
@@ -2144,6 +2174,7 @@ impl JobStore {
             speaker_request_generation: manifest.speaker_request_generation,
             relabel_parent: manifest.relabel_parent.clone(),
             relabel_audio: manifest.relabel_audio.clone(),
+            audio_parent: manifest.audio_parent.clone(),
             primary_timing: primary_timing.clone(),
             playback_tracks: manifest.playback_tracks.clone(),
             one_speaker: manifest.one_speaker,
@@ -2728,6 +2759,109 @@ impl JobStore {
         self.enqueue_speaker_relabel(id, selection, policy, speaker_model, None)
     }
 
+    /// Queue an explicit fresh transcription of one recording's retained audio or
+    /// original import as a linked transcript version. The parent keeps its
+    /// existing transcript and audio; the child owns only its new transcript.
+    pub fn enqueue_retranscription(
+        &self,
+        parent_id: &str,
+        selection: &EngineSelection,
+        policy: RetentionPolicy,
+    ) -> io::Result<Job> {
+        validate_selection(selection)?;
+        policy.validate()?;
+        if policy.text.is_none() {
+            return Err(invalid("Re-transcription requires transcript retention."));
+        }
+        let parent_dir = self.directory(parent_id)?;
+        let _parent_lock = lock_job(&parent_dir)?;
+        let parent: Manifest =
+            serde_json::from_reader(regular_file(&parent_dir.join("job.json"))?)?;
+        if parent.audio_parent.is_some() || parent.relabel_speaker_model.is_some() {
+            return Err(invalid(
+                "Re-transcribe the original recording rather than a transcript version.",
+            ));
+        }
+        let status = retention::status(&self.root, parent_id, unix_now()?)?
+            .ok_or_else(|| invalid("The recording has no managed History entry."))?;
+        if !status.completed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Finish transcription before re-transcribing this recording.",
+            ));
+        }
+        let (source, import_version, import_duration, relabel_audio) = match &parent.source {
+            JobSource::Take(take) if parent_id == format!("take-{take}") => {
+                if status.audio_tracks.is_empty() {
+                    return Err(invalid("The recording's retained audio is unavailable."));
+                }
+                let reference = retained_relabel_reference(self, take)?;
+                let version = reference
+                    .version
+                    .clone()
+                    .ok_or_else(|| invalid("Retained audio has no verified identity."))?;
+                (
+                    JobSource::RecoveredTake(take.clone()),
+                    None,
+                    None,
+                    Some(super::relabel::RelabelAudio::Archive(version)),
+                )
+            }
+            JobSource::File(_) => {
+                let original = parent
+                    .import_reference()
+                    .ok_or_else(|| invalid("The import's original file reference is unavailable."))?;
+                if original.version.is_some() {
+                    original.open_verified()?;
+                }
+                let current = ImportReference::inspect(
+                    crate::transcription::checked_path_for_import(&original.path)?,
+                )?;
+                (
+                    JobSource::File(current.path),
+                    current.version,
+                    current.duration,
+                    None,
+                )
+            }
+            _ => {
+                return Err(invalid(
+                    "This recording has no retained audio or original file for re-transcription.",
+                ));
+            }
+        };
+        let tmp = tempfile::Builder::new()
+            .prefix("file-transcribe-")
+            .tempdir_in(&self.jobs)?;
+        publish(
+            tmp.path(),
+            "job.json",
+            &Manifest {
+                source,
+                selection: selection.clone(),
+                retention: Some(policy.for_import()),
+                import_version,
+                import_duration,
+                import_cancelled: false,
+                relabel_speaker_model: None,
+                speaker_intent: None,
+                speaker_request_generation: 0,
+                relabel_parent: None,
+                relabel_audio,
+                audio_parent: Some(parent_id.to_owned()),
+                primary_timing: None,
+                playback_tracks: Vec::new(),
+                one_speaker: false,
+                streamed_live: false,
+                capture_warning: None,
+            },
+            false,
+        )?;
+        let dir = tmp.keep();
+        sync_dir(&self.jobs)?;
+        self.get(dir.file_name().unwrap().to_str().unwrap())
+    }
+
     /// Once the old result cannot be attributed from its own clock, enqueue a
     /// separate import. Recognition and attribution then share that new clock.
     pub fn enqueue_speaker_relabel(
@@ -2858,6 +2992,7 @@ impl JobStore {
                 speaker_request_generation: 0,
                 relabel_parent: Some(id.to_owned()),
                 relabel_audio,
+                audio_parent: None,
                 primary_timing: None,
                 playback_tracks: Vec::new(),
                 one_speaker: false,

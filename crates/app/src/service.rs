@@ -1,4 +1,4 @@
-pub use crate::history::{HistoryFilter, WritingStatistics};
+pub use crate::history::{HistoryFilter, TranscriptVersion, WritingStatistics};
 pub mod capture_preferences;
 mod capture_alert;
 pub use capture_alert::{CaptureFailure, CaptureInterruption, CapturePreservation};
@@ -56,6 +56,22 @@ use retention::RecoveryStatus as ManagedStatus;
 use retention::RetainedStatus as ManagedStatus;
 
 pub type Row = (String, String, String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryPinTarget {
+    Audio,
+    Transcript,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryDeleteScope {
+    Audio,
+    Transcript,
+    AllTranscripts,
+    AudioAndTranscript,
+    AudioAndAllTranscripts,
+}
 
 #[cfg(any(test, feature = "workspace-ui"))]
 #[derive(Clone, Debug)]
@@ -241,6 +257,31 @@ pub enum Request {
     PreparePlayback { id: String, request: u64, track: Option<u16>, cancel: local_asr::Cancellation },
     #[cfg(any(test, feature = "workspace-ui"))]
     DeleteTranscript(String),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    OpenVersion {
+        id: String,
+        transcript_id: String,
+        request_id: u64,
+    },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    SetPinned {
+        id: String,
+        transcript_id: String,
+        target: HistoryPinTarget,
+        pinned: bool,
+    },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    Retranscribe {
+        id: String,
+        transcript_id: String,
+        use_current_model: bool,
+    },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    DeleteHistory {
+        id: String,
+        transcript_id: String,
+        scope: HistoryDeleteScope,
+    },
     Statistics,
     RetryJob(String),
     Export(String, PathBuf),
@@ -378,6 +419,18 @@ pub enum Update {
     Statistics(WritingStatistics),
     HistoryAudio {
         id: String,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        transcript_id: String,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        versions: Vec<TranscriptVersion>,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        text_pinned: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        audio_pinned: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        original_model: String,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        current_model: Option<String>,
         tracks: Vec<u16>,
         #[cfg(any(test, feature = "workspace-ui"))]
         compressed_tracks: Vec<u16>,
@@ -390,6 +443,35 @@ pub enum Update {
     PlaybackReady { id: String, request: u64, result: Result<Vec<PlaybackFile>, PlaybackLoadError> },
     #[cfg(any(test, feature = "workspace-ui"))]
     TranscriptDeleted { id: String, result: Result<(), String> },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    Pinned {
+        id: String,
+        transcript_id: String,
+        versions: Vec<TranscriptVersion>,
+        text_pinned: bool,
+        audio_pinned: bool,
+        result: Result<String, String>,
+    },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HistoryDeleted {
+        id: String,
+        scope: HistoryDeleteScope,
+        versions: Vec<TranscriptVersion>,
+        has_audio: bool,
+        result: Result<String, String>,
+    },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    RetranscriptionStarted {
+        id: String,
+        version_id: String,
+        result: Result<(), String>,
+    },
+    #[cfg(any(test, feature = "workspace-ui"))]
+    RetranscriptionFinished {
+        id: String,
+        version_id: String,
+        result: Result<(), String>,
+    },
     #[cfg(any(test, feature = "workspace-ui"))]
     ArchiveCapability(bool),
     QueuedDetail {
@@ -469,6 +551,8 @@ pub enum Update {
         #[cfg(any(test, feature = "workspace-ui"))]
         original: Option<OriginalFile>,
         id: String,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        transcript_id: String,
         title: String,
         info: String,
         text: String,
@@ -726,6 +810,16 @@ fn source_title(job: &Job) -> String {
             .into_owned(),
         JobSource::Take(id) | JobSource::RecoveredTake(id) => id.to_owned(),
     }
+}
+
+fn model_label(selection: &EngineSelection) -> String {
+    selection
+        .model
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("speech model")
+        .to_owned()
 }
 
 pub(crate) fn live_view(status: &LiveStatus) -> (String, String) {
@@ -1709,6 +1803,12 @@ enum WorkerCompletion {
     Sealed(ReleaseKey, io::Result<()>),
     #[cfg(any(test, feature = "workspace-ui"))]
     TranscriptDeleted(String, io::Result<()>),
+    #[cfg(any(test, feature = "workspace-ui"))]
+    HistoryDeleted {
+        id: String,
+        scope: HistoryDeleteScope,
+        result: io::Result<()>,
+    },
 }
 
 enum ArchiveWork {
@@ -2029,6 +2129,28 @@ impl Service {
             Err(e) => self.notice(format!(
                 "Preferences unreadable; leaving them untouched. Recovery remains available. {e}"
             )),
+        }
+        if self.jobs.is_some() {
+            let pending_versions: Vec<Job> = self
+                .catalog
+                .values()
+                .filter(|job| {
+                    job.audio_parent.is_some()
+                        && job.status == JobStatus::Pending
+                        && !job.import_cancelled
+                })
+                .cloned()
+                .collect();
+            for job in pending_versions {
+                if let Err(error) =
+                    self.queue_job_with_meeting(job.clone(), &job.selection, true, None)
+                {
+                    self.notice(format!(
+                        "Could not resume re-transcription for {}: {error}",
+                        job.audio_parent.as_deref().unwrap_or(&job.id)
+                    ));
+                }
+            }
         }
         if !self.settings.onboarding_complete {
             self.send(Update::Guide);
@@ -2780,6 +2902,63 @@ impl Service {
                         result: result.map_err(|error| error.to_string()),
                     });
                 }
+                #[cfg(any(test, feature = "workspace-ui"))]
+                WorkerCompletion::HistoryDeleted { id, scope, result } => {
+                    let now = history::now();
+                    let affected: Vec<String> = self
+                        .catalog
+                        .iter()
+                        .filter_map(|(job_id, job)| {
+                            (job_id == &id || job.audio_parent.as_deref() == Some(id.as_str()))
+                                .then(|| job_id.clone())
+                        })
+                        .collect();
+                    for job_id in &affected {
+                        let transcript_gone = retention::transcript_deleted(self.root(), job_id).unwrap_or_default()
+                            || self.jobs.as_ref().and_then(|store| store.result(job_id).ok().flatten()).is_none();
+                        if transcript_gone {
+                            self.immediate.remove(job_id);
+                            self.delivery.joined_groups.retain(|group, jobs| {
+                                group != job_id && !jobs.iter().any(|job| job == job_id)
+                            });
+                            if self.text_cache.as_ref().is_some_and(|(take, _)| {
+                                job_id.strip_prefix("take-") == Some(take.id.as_str())
+                            }) {
+                                self.text_cache = None;
+                            }
+                        }
+                        self.refresh_assets(job_id, now);
+                    }
+                    self.history_entries = None;
+                    self.publish_catalog();
+                    self.publish_recovery();
+                    let versions = self.transcript_versions(&id, &id);
+                    let has_audio = self
+                        .managed
+                        .get(&id)
+                        .is_some_and(|status| !status.audio_tracks.is_empty());
+                    let result = match result {
+                        Ok(()) => Ok(match scope {
+                            HistoryDeleteScope::Audio => "Audio recording deleted.".to_owned(),
+                            HistoryDeleteScope::Transcript => "Transcript deleted.".to_owned(),
+                            HistoryDeleteScope::AllTranscripts => "All transcripts deleted.".to_owned(),
+                            HistoryDeleteScope::AudioAndTranscript => "Audio and transcript deleted.".to_owned(),
+                            HistoryDeleteScope::AudioAndAllTranscripts => {
+                                "Audio and all transcripts deleted.".to_owned()
+                            }
+                        }),
+                        Err(error) => Err(format!(
+                            "Could not delete every selected History item: {error}. Remaining items are still shown."
+                        )),
+                    };
+                    self.send(Update::HistoryDeleted {
+                        id,
+                        scope,
+                        versions,
+                        has_audio,
+                        result,
+                    });
+                }
                 WorkerCompletion::RecoveryRead { take, text, #[cfg(any(test, feature = "workspace-ui"))] description } => {
                     self.recovery_reading = None;
                     if self.recovery.accepts(&take.id) && self.takes.get(&take.id) == Some(&take) {
@@ -2979,37 +3158,152 @@ impl Service {
         Ok(())
     }
 
+    fn text_retained(&self, id: &str) -> bool {
+        if let Some(status) = self.managed.get(id) {
+            return status.has_text;
+        }
+        self.jobs
+            .as_ref()
+            .and_then(|store| store.result(id).ok().flatten())
+            .is_some_and(|result| !result.corrected.trim().is_empty())
+    }
+
+    /// Available transcript versions of one recording in chronological order,
+    /// including the root transcript when it is retained. Child jobs are explicit
+    /// re-transcriptions and never appear as separate History recordings.
+    fn ordered_transcript_ids(&self, root_id: &str) -> Vec<(Option<u128>, String)> {
+        let mut found = Vec::new();
+        for (start, id) in &self.submission_order {
+            let Some(job) = self.catalog.get(id) else { continue };
+            if job.status != JobStatus::Completed {
+                continue;
+            }
+            if id != root_id && job.audio_parent.as_deref() != Some(root_id) {
+                continue;
+            }
+            if !self.text_retained(id) {
+                continue;
+            }
+            found.push((*start, id.clone()));
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        found
+    }
+
+    fn transcript_versions(
+        &self,
+        root_id: &str,
+        selected_id: &str,
+    ) -> Vec<TranscriptVersion> {
+        let ordered = self.ordered_transcript_ids(root_id);
+        let has_root = ordered.iter().any(|(_, id)| id == root_id);
+        let mut child_number = if has_root { 2 } else { 1 };
+        let mut versions: Vec<TranscriptVersion> = ordered
+            .into_iter()
+            .map(|(_, id)| {
+                let job = self.catalog.get(&id);
+                let model = job
+                    .and_then(|job| job.selection.model.file_stem())
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("speech model");
+                let label = if id == root_id {
+                    format!("Original · {model}")
+                } else {
+                    let number = child_number;
+                    child_number += 1;
+                    format!("Version {number} · {model}")
+                };
+                TranscriptVersion {
+                    text_pinned: self
+                        .managed
+                        .get(&id)
+                        .is_some_and(|status| status.text_pinned),
+                    selected: id == selected_id,
+                    id,
+                    label,
+                }
+            })
+            .collect();
+        versions.reverse();
+        versions
+    }
+
+    fn history_models(&self, root_id: &str) -> (String, Option<String>) {
+        let original = self
+            .catalog
+            .get(root_id)
+            .map(|job| model_label(&job.selection))
+            .unwrap_or_else(|| "speech model".into());
+        let current = self.selection().map(|selection| model_label(&selection));
+        (original, current)
+    }
+
     fn history_snapshot(&mut self) -> Arc<[Entry]> {
-        self.history_entries
-            .get_or_insert_with(|| {
-                self.submission_order
-                    .iter()
-                    .rev()
-                    .filter_map(|(start, id)| self.catalog.get(id).map(|job| (*start, job)))
-                    .filter(|(_, job)| job.status == JobStatus::Completed)
-                    .filter(|(_, job)| {
-                        self.managed
-                            .get(&job.id)
-                            .is_none_or(|s| s.has_text || !s.audio_tracks.is_empty())
-                    })
-                    .map(|(start, job)| {
-                        use utterlane_desktop::statistics::{Kind, local_start_day};
-                        let (kind, seconds) = history::measured_source(job, &self.takes);
-                        Entry {
-                            id: job.id.clone(),
-                            title: source_title(job),
-                            source: HistoryFilter::for_source(&job.source),
-                            day: start.and_then(local_start_day),
-                            imported: kind == Kind::Import,
-                            personal: kind == Kind::Writing,
-                            seconds,
-                            has_audio: self
-                                .managed
-                                .get(&job.id)
-                                .is_some_and(|s| !s.audio_tracks.is_empty()),
-                        }
-                    })
-                    .chain(self.managed.iter()
+        if self.history_entries.is_none() {
+            let entries = self.build_history_entries();
+            self.history_entries = Some(entries);
+        }
+        self.history_entries.as_ref().expect("cached History entries").clone()
+    }
+
+    fn build_history_entries(&self) -> Arc<[Entry]> {
+                let mut children: BTreeMap<String, Vec<(Option<u128>, String)>> = BTreeMap::new();
+                for (start, id) in &self.submission_order {
+                    let Some(job) = self.catalog.get(id) else { continue };
+                    if job.status != JobStatus::Completed {
+                        continue;
+                    }
+                    let Some(parent) = job.audio_parent.as_deref() else { continue };
+                    if !self.text_retained(id) {
+                        continue;
+                    }
+                    children
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .push((*start, id.clone()));
+                }
+                let mut entries = Vec::new();
+                for (start, id) in self.submission_order.iter().rev() {
+                    let Some(job) = self.catalog.get(id) else { continue };
+                    if job.audio_parent.is_some() || job.status != JobStatus::Completed {
+                        continue;
+                    }
+                    let root_managed = self.managed.get(id);
+                    let root_is_legacy = root_managed.is_none();
+                    let root_text = root_managed.is_none_or(|status| status.has_text);
+                    let has_audio = root_managed.is_some_and(|status| !status.audio_tracks.is_empty());
+                    let mut versions = Vec::new();
+                    if root_text {
+                        versions.push((*start, id.clone()));
+                    }
+                    if let Some(extra) = children.get(id) {
+                        versions.extend(extra.iter().cloned());
+                    }
+                    versions.sort_by(|a, b| {
+                        a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                    });
+                    let transcripts: Vec<String> = versions.into_iter().rev().map(|(_, id)| id).collect();
+                    if transcripts.is_empty() && !has_audio && !root_is_legacy {
+                        continue;
+                    }
+                    use utterlane_desktop::statistics::{Kind, local_start_day};
+                    let (kind, seconds) = history::measured_source(job, &self.takes);
+                    entries.push(Entry {
+                        id: job.id.clone(),
+                        title: source_title(job),
+                        source: HistoryFilter::for_source(&job.source),
+                        day: start.and_then(local_start_day),
+                        imported: kind == Kind::Import,
+                        personal: kind == Kind::Writing,
+                        seconds,
+                        has_audio,
+                        transcripts,
+                    });
+                }
+                entries.extend(
+                    self.managed
+                        .iter()
                         .filter(|(id, s)| !self.live_jobs.contains(*id) && !s.completed && !s.audio_tracks.is_empty())
                         .map(|(id, _)| Entry {
                             id: id.clone(),
@@ -3020,10 +3314,10 @@ impl Service {
                             seconds: None,
                             day: None,
                             has_audio: true,
-                        }))
-                    .collect()
-            })
-            .clone()
+                            transcripts: vec![id.clone()],
+                        }),
+                );
+                entries.into()
     }
 
     fn read(&self, request: ReadRequest) -> io::Result<()> {
@@ -3054,10 +3348,79 @@ impl Service {
             source_title(self.completed_job(&id)?)
         };
         let session_text = if queued { self.immediate.get(&id).cloned() } else { None };
-        let labels = self.session_speaker_labels.get(&id).cloned().unwrap_or_default().into_iter()
+        let labels = if queued {
+            Vec::new()
+        } else {
+            self.session_speaker_labels.get(&id).cloned().unwrap_or_default().into_iter()
+                .map(|segment| (segment.start_ms, segment.end_ms, segment.speaker, segment.text))
+                .collect()
+        };
+        let transcript_id = if queued {
+            id.clone()
+        } else {
+            self.ordered_transcript_ids(&id)
+                .last()
+                .map(|(_, id)| id.clone())
+                .unwrap_or_else(|| id.clone())
+        };
+        let versions = if queued {
+            Vec::new()
+        } else {
+            self.transcript_versions(&id, &transcript_id)
+        };
+        let (original_model, current_model) = if queued {
+            (String::new(), None)
+        } else {
+            self.history_models(&id)
+        };
+        self.read(ReadRequest::Open {
+            id: transcript_id,
+            root_id: id,
+            title,
+            queued,
+            session_text,
+            labels,
+            request,
+            versions,
+            original_model,
+            current_model,
+        })
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn open_version(
+        &mut self,
+        root_id: String,
+        transcript_id: String,
+        request: u64,
+    ) -> io::Result<()> {
+        let root = self
+            .catalog
+            .get(&root_id)
+            .filter(|job| job.audio_parent.is_none())
+            .ok_or_else(|| problem("This History recording is no longer available."))?;
+        let available = self.ordered_transcript_ids(&root_id);
+        if !available.iter().any(|(_, id)| id == &transcript_id) {
+            return Err(problem("This transcript version is no longer available."));
+        }
+        let title = source_title(root);
+        let versions = self.transcript_versions(&root_id, &transcript_id);
+        let (original_model, current_model) = self.history_models(&root_id);
+        let labels = self.session_speaker_labels.get(&transcript_id).cloned().unwrap_or_default().into_iter()
             .map(|segment| (segment.start_ms, segment.end_ms, segment.speaker, segment.text))
             .collect();
-        self.read(ReadRequest::Open { id, title, queued, session_text, labels, request })
+        self.read(ReadRequest::Open {
+            id: transcript_id,
+            root_id,
+            title,
+            queued: false,
+            session_text: None,
+            labels,
+            request: Some(request),
+            versions,
+            original_model,
+            current_model,
+        })
     }
 
     fn text_for_action(&self, id: &str, allow_immediate: bool) -> io::Result<String> {
@@ -3131,6 +3494,280 @@ impl Service {
     }
 
     #[cfg(any(test, feature = "workspace-ui"))]
+    fn history_pin_snapshot(
+        &self,
+        id: &str,
+        transcript_id: &str,
+    ) -> (Vec<TranscriptVersion>, bool, bool) {
+        (
+            self.transcript_versions(id, transcript_id),
+            self.managed.get(transcript_id).is_some_and(|status| status.text_pinned),
+            self.managed.get(id).is_some_and(|status| status.audio_pinned),
+        )
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn apply_history_pin(
+        &mut self,
+        id: &str,
+        transcript_id: &str,
+        target: HistoryPinTarget,
+        pinned: bool,
+    ) -> Result<String, String> {
+        let root = self
+            .catalog
+            .get(id)
+            .filter(|job| job.audio_parent.is_none())
+            .ok_or_else(|| "Could not update the History pin: This History recording is no longer available.".to_owned())?;
+        let _ = root;
+        let now = history::now();
+        let store = self.store().map_err(|error| error.to_string())?.clone();
+        let target_text = matches!(target, HistoryPinTarget::Transcript | HistoryPinTarget::Both);
+        let target_audio = matches!(target, HistoryPinTarget::Audio | HistoryPinTarget::Both);
+        let text_pin_before = self
+            .managed
+            .get(transcript_id)
+            .is_some_and(|status| status.text_pinned);
+        if target_text
+            && (!self.ordered_transcript_ids(id).iter().any(|(_, version)| version == transcript_id)
+                || !self.text_retained(transcript_id))
+        {
+            return Err(
+                "Could not update the History pin: This transcript version is no longer retained."
+                    .into(),
+            );
+        }
+        if target_audio {
+            let status = retention::status(self.root(), id, now)
+                .map_err(|error| format!("Could not update the History pin: {error}"))?
+                .ok_or_else(|| "Could not update the History pin: This recording has no managed History audio.".to_owned())?;
+            if status.audio_tracks.is_empty() {
+                return Err("Could not update the History pin: This recording has no retained audio.".into());
+            }
+        }
+        let mut text_changed = false;
+        if target_text {
+            store
+                .set_text_pinned(transcript_id, pinned, now)
+                .map_err(|error| format!("Could not update the transcript pin: {error}"))?;
+            text_changed = true;
+        }
+        if target_audio
+            && let Err(error) = store.set_audio_pinned(id, pinned, now)
+        {
+            if text_changed && text_pin_before != pinned {
+                let _ = store.set_text_pinned(transcript_id, text_pin_before, now);
+            }
+            let refreshed = history::now();
+            self.refresh_assets(id, refreshed);
+            self.refresh_assets(transcript_id, refreshed);
+            self.history_entries = None;
+            self.publish_catalog();
+            return Err(format!("Could not update the audio pin: {error}"));
+        }
+        let refreshed = history::now();
+        self.refresh_assets(id, refreshed);
+        self.refresh_assets(transcript_id, refreshed);
+        self.history_entries = None;
+        self.publish_catalog();
+        Ok(if pinned {
+            match target {
+                HistoryPinTarget::Audio => "Audio pinned.".into(),
+                HistoryPinTarget::Transcript => "Transcript pinned.".into(),
+                HistoryPinTarget::Both => "Audio and transcript pinned.".into(),
+            }
+        } else {
+            match target {
+                HistoryPinTarget::Audio => "Unpinned. Audio retention countdown starts now.".into(),
+                HistoryPinTarget::Transcript => "Unpinned. Transcript retention countdown starts now.".into(),
+                HistoryPinTarget::Both => "Unpinned. Audio and transcript retention countdowns start now.".into(),
+            }
+        })
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn update_history_pin(
+        &mut self,
+        id: String,
+        transcript_id: String,
+        target: HistoryPinTarget,
+        pinned: bool,
+    ) {
+        let result = self.apply_history_pin(&id, &transcript_id, target, pinned);
+        let (versions, text_pinned, audio_pinned) = self.history_pin_snapshot(&id, &transcript_id);
+        self.send(Update::Pinned {
+            id,
+            transcript_id,
+            versions,
+            text_pinned,
+            audio_pinned,
+            result,
+        });
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn delete_history(
+        &mut self,
+        id: String,
+        transcript_id: String,
+        scope: HistoryDeleteScope,
+    ) -> io::Result<()> {
+        let root = self
+            .catalog
+            .get(&id)
+            .filter(|job| job.audio_parent.is_none())
+            .ok_or_else(|| problem("This History recording is no longer available."))?;
+        let _ = root;
+        if self
+            .waiting
+            .iter()
+            .chain(self.running.keys())
+            .any(|version| {
+                self.catalog
+                    .get(version)
+                    .is_some_and(|job| job.audio_parent.as_deref() == Some(id.as_str()))
+            })
+        {
+            return Err(problem(
+                "Wait for re-transcription to finish before deleting from History.",
+            ));
+        }
+        let now = history::now();
+        let all_transcripts: Vec<String> = self
+            .ordered_transcript_ids(&id)
+            .into_iter()
+            .map(|(_, transcript)| transcript)
+            .collect();
+        let delete_audio = matches!(
+            scope,
+            HistoryDeleteScope::Audio
+                | HistoryDeleteScope::AudioAndTranscript
+                | HistoryDeleteScope::AudioAndAllTranscripts
+        );
+        let transcripts = match scope {
+            HistoryDeleteScope::Audio => Vec::new(),
+            HistoryDeleteScope::Transcript | HistoryDeleteScope::AudioAndTranscript => {
+                vec![transcript_id.clone()]
+            }
+            HistoryDeleteScope::AllTranscripts | HistoryDeleteScope::AudioAndAllTranscripts => {
+                all_transcripts.clone()
+            }
+        };
+        if delete_audio {
+            if self.archiving.contains(&id) || self.compressing.contains(&id) {
+                return Err(problem(
+                    "Wait for audio archival to finish before deleting this recording's audio.",
+                ));
+            }
+            let status = retention::status(self.root(), &id, now)?
+                .ok_or_else(|| problem("This recording has no managed History audio."))?;
+            if status.audio_tracks.is_empty() {
+                return Err(problem("This recording has no retained audio to delete."));
+            }
+        }
+        if !transcripts.is_empty() {
+            for transcript in &transcripts {
+                if !all_transcripts.contains(transcript) {
+                    return Err(problem("This transcript version is no longer retained."));
+                }
+                self.completed_job(transcript)?;
+                if self.delivery.awaits_delivery(transcript) {
+                    return Err(problem(
+                        "Resolve the pending delivery for this take before deleting its transcript.",
+                    ));
+                }
+                if self.running.contains_key(transcript) || self.speakers_running.contains(transcript) {
+                    return Err(problem(
+                        "Wait for processing on this transcript before deleting it.",
+                    ));
+                }
+            }
+        } else if scope != HistoryDeleteScope::Audio {
+            return Err(problem("This recording has no retained transcripts to delete."));
+        }
+        let store = self.store()?.clone();
+        let completed = self.completed_tx.clone();
+        self.helpers.push(
+            thread::Builder::new()
+                .name("utterlane-delete-history".into())
+                .spawn(move || {
+                    let result = (|| -> io::Result<()> {
+                        if delete_audio {
+                            store.delete_audio(&id)?;
+                        }
+                        for transcript in transcripts {
+                            store.delete_transcript(&transcript)?;
+                        }
+                        Ok(())
+                    })();
+                    let _ = completed.send(WorkerCompletion::HistoryDeleted { id, scope, result });
+                })?,
+        );
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
+    fn retranscribe_history(
+        &mut self,
+        id: &str,
+        transcript_id: &str,
+        use_current_model: bool,
+    ) -> Result<String, String> {
+        let root = self
+            .catalog
+            .get(id)
+            .filter(|job| job.audio_parent.is_none())
+            .ok_or_else(|| "This History recording is no longer available.".to_owned())?;
+        if self
+            .waiting
+            .iter()
+            .chain(self.running.keys())
+            .any(|version| {
+                self.catalog
+                    .get(version)
+                    .is_some_and(|job| job.audio_parent.as_deref() == Some(id))
+            })
+        {
+            return Err("A re-transcription is already in progress for this recording.".into());
+        }
+        if !transcript_id.is_empty()
+            && transcript_id != id
+            && self
+                .catalog
+                .get(transcript_id)
+                .is_none_or(|job| job.audio_parent.as_deref() != Some(id))
+        {
+            return Err("This transcript version does not belong to this recording.".into());
+        }
+        let selection = if use_current_model {
+            self.selection()
+                .ok_or_else(|| "Choose a local engine and speech model before re-transcribing.".to_owned())?
+        } else {
+            root.selection.clone()
+        };
+        let policy = self.settings.retention_policy();
+        if policy.text.is_none() {
+            return Err(
+                "Turn on automatic transcript history before re-transcribing this recording."
+                    .to_owned(),
+            );
+        }
+        let store = self.store().map_err(|error| error.to_string())?.clone();
+        let job = store
+            .enqueue_retranscription(id, &selection, policy)
+            .map_err(|error| format!("Could not prepare re-transcription: {error}"))?;
+        let version_id = job.id.clone();
+        if let Err(error) = self.queue_job_with_meeting(job, &selection, false, None) {
+            let _ = store.set_import_cancelled(&version_id, true);
+            return Err(format!("Could not queue re-transcription: {error}"));
+        }
+        self.publish_catalog();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.publish_import_queue();
+        Ok(version_id)
+    }
+
+    #[cfg(any(test, feature = "workspace-ui"))]
     fn publish_import_queue(&self) {
         let paused = self.background_paused.load(Ordering::Acquire);
         let mut jobs = Vec::new();
@@ -3140,6 +3777,9 @@ impl Service {
             let Some(job) = self.catalog.get(id) else { continue };
             // Clear the notification before reading. A later worker sample then remains pending for the next controller tick.
             run.take_progress_changed();
+            if job.audio_parent.is_some() {
+                continue;
+            }
             let audio = run.audio_progress();
             let stage = ImportStage::running(run.cancelled(), run.publishing(), audio.decoded, paused);
             finishing |= stage != ImportStage::Decoding;
@@ -3150,7 +3790,7 @@ impl Service {
             });
         }
         let waiting = self.waiting.iter().filter_map(|id| self.catalog.get(id))
-            .filter(|job| job.source.is_import());
+            .filter(|job| job.source.is_import() && job.audio_parent.is_none());
         let mut queued = Vec::new();
         for job in waiting {
             let mut audio = transcription::ImportAudioProgress::default();
@@ -3183,6 +3823,9 @@ impl Service {
         let mut session = vec![];
         for (_, id) in self.submission_order.iter().rev() {
             let job = &self.catalog[id];
+            if job.audio_parent.is_some() {
+                continue;
+            }
             let detail = if job.status == JobStatus::Completed {
                 match self.managed.get(id) {
                     None => "Completed".into(),
@@ -4232,14 +4875,42 @@ impl Service {
                 }
                 Err(_) if cancelled_import => self.finish_import_cancellation(&id),
                 Err(e) => {
-                    if id.starts_with("file-") {
-                        self.refresh_import_expiry(&id, history::now());
-                    }
-                    self.job_speakers.remove(&id);
-                    self.delivery.terminal(&id, false, &self.ui, self.copy);
                     let error = e.to_string();
-                    self.notice(transcription_failure_notice(&id, &error));
-                    self.failures.insert(id.clone(), error);
+                    let history_parent = self
+                        .catalog
+                        .get(&id)
+                        .and_then(|job| job.audio_parent.clone());
+                    if let Some(root_id) = history_parent {
+                        let _ = &root_id;
+                        self.failures.remove(&id);
+                        self.job_speakers.remove(&id);
+                        if let Ok(store) = self.store() {
+                            let _ = store.set_import_cancelled(&id, true);
+                        }
+                        if let Some(job) = self.catalog.get_mut(&id) {
+                            job.import_cancelled = true;
+                        }
+                        self.publish_catalog();
+                        self.publish_recovery();
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        self.send(Update::RetranscriptionFinished {
+                            id: root_id,
+                            version_id: id.clone(),
+                            result: Err(error),
+                        });
+                        #[cfg(not(any(test, feature = "workspace-ui")))]
+                        self.notice(format!(
+                            "Re-transcription failed: {error}. Existing transcripts remain available."
+                        ));
+                    } else {
+                        if id.starts_with("file-") {
+                            self.refresh_import_expiry(&id, history::now());
+                        }
+                        self.job_speakers.remove(&id);
+                        self.delivery.terminal(&id, false, &self.ui, self.copy);
+                        self.notice(transcription_failure_notice(&id, &error));
+                        self.failures.insert(id.clone(), error);
+                    }
                 }
             }
             self.publish_catalog();
@@ -4626,9 +5297,10 @@ impl Service {
         session_open: bool,
     ) {
         self.history_entries = None;
+        let history_parent = self.catalog.get(&id).and_then(|job| job.audio_parent.clone());
         let mut one_speaker = false;
         if let Some(job) = self.catalog.get_mut(&id) {
-            if session_open && job.status != JobStatus::Completed {
+            if session_open && history_parent.is_none() && job.status != JobStatus::Completed {
                 history::observe_completion(&mut self.session_statistics, &self.workspace.root, job, &self.takes, &result.corrected);
             }
             job.status = JobStatus::Completed;
@@ -4652,6 +5324,25 @@ impl Service {
         let temporary = session_open
             && assets.is_some_and(|s| s.completed) && text_was_disabled
             && !result.corrected.trim().is_empty();
+        if let Some(root_id) = history_parent {
+            self.publish_catalog();
+            let result: Result<(), String> = if result.corrected.trim().is_empty() {
+                Err("No speech was recognized in this recording.".into())
+            } else {
+                Ok(())
+            };
+            #[cfg(any(test, feature = "workspace-ui"))]
+            self.send(Update::RetranscriptionFinished {
+                id: root_id,
+                version_id: id,
+                result,
+            });
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            {
+                let _ = (root_id, result);
+            }
+            return;
+        }
         if let Some(request) = self.job_speakers.remove(&id)
             .or(relabel)
             .or_else(|| (has_text && one_speaker).then_some(SpeakerRequest::One))
@@ -5839,6 +6530,10 @@ impl Service {
             Request::Open(id) | Request::OpenQueued(id) => self.open_result(id, queued_result, None)?,
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::OpenWorkspaceResult { id, queued, request_id } => self.open_result(id, queued, Some(request_id))?,
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::OpenVersion { id, transcript_id, request_id } => {
+                self.open_version(id, transcript_id, request_id)?;
+            }
             Request::PickTranscript { request_id, id } => {
                 // Even a missing result must release this particular pending picker action, not a later one for the same job.
                 if let Err(e) = self.completed_job(&id).and_then(|_| {
@@ -5937,6 +6632,37 @@ impl Service {
             Request::DeleteTranscript(id) => {
                 if let Err(error) = self.delete_transcript(id.clone()) {
                     self.send(Update::TranscriptDeleted { id, result: Err(error.to_string()) });
+                }
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::SetPinned { id, transcript_id, target, pinned } => {
+                self.update_history_pin(id, transcript_id, target, pinned);
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::Retranscribe { id, transcript_id, use_current_model } => {
+                let result = self.retranscribe_history(&id, &transcript_id, use_current_model);
+                let version_id = result.as_ref().cloned().unwrap_or_default();
+                self.send(Update::RetranscriptionStarted {
+                    id,
+                    version_id,
+                    result: result.map(|_| ()),
+                });
+            }
+            #[cfg(any(test, feature = "workspace-ui"))]
+            Request::DeleteHistory { id, transcript_id, scope } => {
+                if let Err(error) = self.delete_history(id.clone(), transcript_id, scope) {
+                    let versions = self.transcript_versions(&id, &id);
+                    let has_audio = self
+                        .managed
+                        .get(&id)
+                        .is_some_and(|status| !status.audio_tracks.is_empty());
+                    self.send(Update::HistoryDeleted {
+                        id,
+                        scope,
+                        versions,
+                        has_audio,
+                        result: Err(format!("Could not delete History items: {error}")),
+                    });
                 }
             }
             Request::Export(id, dest) | Request::ExportQueued(id, dest) => {

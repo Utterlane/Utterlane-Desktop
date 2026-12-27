@@ -139,6 +139,17 @@ pub(crate) struct Entry {
     pub seconds: Option<f64>,
     pub day: Option<Day>,
     pub has_audio: bool,
+    /// Transcript job IDs for this recording, newest first. The first entry is the newest retained version; the root ID remains present even when only audio survives.
+    pub transcripts: Vec<String>,
+}
+
+/// One selectable transcript version of a recording in the result detail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptVersion {
+    pub id: String,
+    pub label: String,
+    pub text_pinned: bool,
+    pub selected: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,12 +299,18 @@ pub(crate) enum ReadRequest {
     },
     Statistics(Arc<[Entry]>, Arc<Activity>),
     Open {
+        /// Selected transcript version whose text is displayed.
         id: String,
+        /// Root recording job owning retained audio and the original import path.
+        root_id: String,
         title: String,
         queued: bool,
         session_text: Option<String>,
         labels: Vec<(u64, u64, Option<u8>, String)>,
         request: Option<u64>,
+        versions: Vec<TranscriptVersion>,
+        original_model: String,
+        current_model: Option<String>,
     },
     Copy(String),
     ExportTrack {
@@ -364,29 +381,68 @@ impl ReadRequest {
                     if filter != HistoryFilter::All && entry.source != Some(filter) {
                         continue;
                     }
-                    let text = match store.result(&entry.id) {
-                        Ok(Some(result)) if !result.corrected.trim().is_empty() => result.corrected,
-                        Ok(_) if include_audio && entry.has_audio => {
-                            match retention::status(root, &entry.id, now()) {
-                                Ok(Some(status)) if !status.audio_tracks.is_empty() => String::new(),
-                                Ok(_) => continue,
-                                Err(_) => {
-                                    unavailable += 1;
-                                    continue;
+                    let mut newest_id: Option<String> = None;
+                    let mut newest_text: Option<String> = None;
+                    let mut matched_id: Option<String> = None;
+                    let mut matched_text: Option<String> = None;
+                    let mut read_errors = 0usize;
+                    for transcript in &entry.transcripts {
+                        match store.result(transcript) {
+                            Ok(Some(result)) if !result.corrected.trim().is_empty() => {
+                                if newest_text.is_none() {
+                                    newest_id = Some(transcript.clone());
+                                    newest_text = Some(result.corrected.clone());
+                                }
+                                if !query.is_empty() && search_key(&result.corrected).contains(&query) {
+                                    matched_id = Some(transcript.clone());
+                                    matched_text = Some(result.corrected);
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => read_errors += 1,
+                        }
+                    }
+                    let title_matches = query.is_empty() || search_key(&entry.title).contains(&query);
+                    let text = if let Some(text) = matched_text {
+                        text
+                    } else if let Some(text) = newest_text {
+                        if title_matches { text } else { continue; }
+                    } else if read_errors > 0 {
+                        unavailable += 1;
+                        continue;
+                    } else if include_audio && entry.has_audio {
+                        match retention::status(root, &entry.id, now()) {
+                            Ok(Some(status)) if !status.audio_tracks.is_empty() => {
+                                if title_matches { String::new() } else { continue; }
+                            }
+                            Ok(_) => continue,
+                            Err(_) => {
+                                unavailable += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        continue;
+                    };
+                    let mut pinned = false;
+                    if include_audio {
+                        pinned = retention::status(root, &entry.id, now())
+                            .ok()
+                            .flatten()
+                            .is_some_and(|status| status.audio_pinned);
+                        if !pinned {
+                            for transcript in &entry.transcripts {
+                                if retention::status(root, transcript, now())
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|status| status.text_pinned)
+                                {
+                                    pinned = true;
+                                    break;
                                 }
                             }
                         }
-                        Ok(_) => continue,
-                        Err(_) => {
-                            unavailable += 1;
-                            continue;
-                        }
-                    };
-                    if !query.is_empty()
-                        && !search_key(&text).contains(&query)
-                        && !search_key(&entry.title).contains(&query)
-                    {
-                        continue;
                     }
                     if skip > 0 {
                         skip -= 1;
@@ -406,13 +462,25 @@ impl ReadRequest {
                         });
                         break;
                     } else {
+                        let preview = if text.is_empty() {
+                            "Audio only \u{2014} no retained text".into()
+                        } else {
+                            preview(&text)
+                        };
+                        let row_id = if include_audio {
+                            entry.id.clone()
+                        } else {
+                            matched_id
+                                .or(newest_id)
+                                .unwrap_or_else(|| entry.id.clone())
+                        };
                         rows.push((
-                            entry.id.clone(),
+                            row_id,
                             entry.title.clone(),
-                            if text.is_empty() {
-                                "Audio only · no retained text".into()
+                            if pinned {
+                                format!("Pinned \u{00b7} {preview}")
                             } else {
-                                preview(&text)
+                                preview
                             },
                         ));
                     }
@@ -441,12 +509,29 @@ impl ReadRequest {
                     if stopped.load(Ordering::Relaxed) {
                         break;
                     }
-                    let result = match store.result(&entry.id) {
-                        Ok(Some(result)) => result,
-                        Ok(None) => continue,
-                        Err(_) => {
-                            totals.unavailable += 1;
-                            continue;
+                    let result = {
+                        let mut found = None;
+                        let mut failed = None;
+                        for transcript in &entry.transcripts {
+                            match store.result(transcript) {
+                                Ok(Some(result)) => {
+                                    found = Some(result);
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    failed = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                        match (found, failed) {
+                            (Some(result), _) => result,
+                            (None, None) => continue,
+                            (None, Some(_)) => {
+                                totals.unavailable += 1;
+                                continue;
+                            }
                         }
                     };
                     let kind = if entry.imported {
@@ -482,7 +567,18 @@ impl ReadRequest {
                 let _ = session;
                 Ok(Update::Statistics(totals))
             }
-            Self::Open { id, title, queued, session_text, labels, request } => {
+            Self::Open {
+                id,
+                root_id,
+                title,
+                queued,
+                session_text,
+                labels,
+                request,
+                versions: _,
+                original_model: _,
+                current_model: _,
+            } => {
                 #[cfg(not(any(test, feature = "workspace-ui")))]
                 let _ = (request, labels);
                 #[cfg(any(test, feature = "workspace-ui"))]
@@ -495,15 +591,15 @@ impl ReadRequest {
                             result.recovery_warning.unwrap_or_else(|| "Completed local transcription".into()),
                             result.corrected,
                         ),
-                        None if retention::status(root, &id, now())?.is_some_and(|s| !s.audio_tracks.is_empty()) => {
+                        None if retention::status(root, &root_id, now())?.is_some_and(|s| !s.audio_tracks.is_empty()) => {
                             ("Audio only · no retained text".into(), String::new())
                         }
                         None => return Err(io::Error::other("The result was not retained or has expired.")),
                     }
                 };
                 #[cfg(any(test, feature = "workspace-ui"))]
-                let original = if id.starts_with("file-") {
-                    store.import_reference(&id).ok().flatten().map(|reference| {
+                let original = if root_id.starts_with("file-") {
+                    store.import_reference(&root_id).ok().flatten().map(|reference| {
                         let available = reference.open_verified().is_ok();
                         let display_path = reference.path().to_string_lossy().into_owned();
                         crate::service::OriginalFile { reference, display_path, available }
@@ -519,7 +615,7 @@ impl ReadRequest {
                         labels,
                         #[cfg(any(test, feature = "workspace-ui"))]
                         original,
-                        id,
+                        id: root_id,
                         title,
                         info,
                         text,
@@ -530,7 +626,9 @@ impl ReadRequest {
                         request_id: request,
                         #[cfg(any(test, feature = "workspace-ui"))]
                         original,
-                        id,
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        transcript_id: id.clone(),
+                        id: root_id,
                         title,
                         info,
                         text,
@@ -643,10 +741,12 @@ pub(crate) fn run_reader(
             ReadRequest::Search { cancelled, .. } => Some(cancelled.clone()),
             _ => None,
         };
-        let detail = if let ReadRequest::Open { id, .. } = &request {
-            Some(id.clone())
-        } else {
-            None
+        let detail = match &request {
+            ReadRequest::Open { id, root_id, versions, original_model, current_model, .. } => Some((
+                root_id.clone(), id.clone(), versions.clone(),
+                original_model.clone(), current_model.clone(),
+            )),
+            _ => None,
         };
         let selected = match &request {
             ReadRequest::Open { id, .. } | ReadRequest::Pick { id, .. } | ReadRequest::Copy(id) => {
@@ -669,11 +769,13 @@ pub(crate) fn run_reader(
             stopped.store(true, Ordering::Relaxed);
             continue;
         }
-        if let Some(id) = detail
+        if let Some((id, transcript_id, versions, original_model, current_model)) = detail
             && !stopped.load(Ordering::Relaxed)
         {
             #[cfg(any(test, feature = "workspace-ui"))]
-            let (tracks, compressed_tracks, session_retry) = {
+            let mut versions = versions;
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let (tracks, compressed_tracks, session_retry, audio_pinned) = {
                 let status = retention::recovery_status(root, &id, now()).ok().flatten().unwrap_or_default();
                 let mut tracks = Vec::new();
                 let mut compressed_tracks = Vec::new();
@@ -686,12 +788,42 @@ pub(crate) fn run_reader(
                     }
                 }
                 let eligible = id.starts_with("take-") && tracks.contains(&0) && status.can_retry_archived_take();
-                (tracks, compressed_tracks, eligible)
+                (tracks, compressed_tracks, eligible, status.audio_pinned)
             };
             #[cfg(not(any(test, feature = "workspace-ui")))]
-            let tracks = retention::status(root, &id, now()).ok().flatten().unwrap_or_default().audio_tracks;
+            let (tracks, audio_pinned) = {
+                let status = retention::status(root, &id, now()).ok().flatten().unwrap_or_default();
+                (status.audio_tracks, status.audio_pinned)
+            };
+            #[cfg(not(any(test, feature = "workspace-ui")))]
+            let _ = (versions, audio_pinned, &original_model, &current_model);
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let text_pinned = retention::status(root, &transcript_id, now())
+                .ok()
+                .flatten()
+                .is_some_and(|status| status.text_pinned);
+            #[cfg(any(test, feature = "workspace-ui"))]
+            for version in &mut versions {
+                version.selected = version.id == transcript_id;
+                version.text_pinned = retention::status(root, &version.id, now())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|status| status.text_pinned);
+            }
             let _ = ui.send(Update::HistoryAudio {
                 id: id.clone(),
+                #[cfg(any(test, feature = "workspace-ui"))]
+                transcript_id: transcript_id.clone(),
+                #[cfg(any(test, feature = "workspace-ui"))]
+                versions,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                text_pinned,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                audio_pinned,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                original_model,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                current_model,
                 #[cfg(any(test, feature = "workspace-ui"))]
                 compressed_tracks,
                 #[cfg(any(test, feature = "workspace-ui"))]
@@ -701,15 +833,14 @@ pub(crate) fn run_reader(
                 tracks,
             });
             // Existing annotations are optional and are never a reason to withhold the already-delivered plain detail.
-            if id.starts_with("take-meeting-")
-                && let Ok(Some(plain)) = store.result(&id)
-                && let Ok(Some(labels)) = store.speaker_labels(&id, &plain)
+            if let Ok(Some(plain)) = store.result(&transcript_id)
+                && let Ok(Some(labels)) = store.speaker_labels(&transcript_id, &plain)
             {
                 let segments = labels
                     .into_iter()
                     .map(|s| (s.start_ms, s.end_ms, s.speaker, s.text))
                     .collect();
-                let _ = ui.send(Update::SpeakerLabels { id, segments });
+                let _ = ui.send(Update::SpeakerLabels { id: transcript_id, segments });
             }
         }
     }
