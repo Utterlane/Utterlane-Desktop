@@ -2,6 +2,16 @@
 
 Keep this list focused on verified, recurring mistakes. For each entry, record what users see, the mechanism, what to avoid, and how to verify the affected workflow.
 
+## Native word timing alignment must ignore transcript separator whitespace
+
+**Symptoms.** A live take containing spaced French punctuation (for example raw `bonjour ?` with native word `bonjour?`) stopped after its committed prefix with `Live recognition failed: Decode a timed speech window: resident speech worker reported an error. Committed words were kept without replaying saved audio.` The worker's null-inherited stderr showed `utterlane-speech-worker: Incomplete native word timing`; the rest of the saved audio was never transcribed by the live session.
+
+**Cause.** `select_with_ends` in `crates/local-asr/src/bin/utterlane-speech-worker/ownership.rs` required each native word to be an exact `str::find` substring of the raw transcript. CrispASR can group punctuation with the word (`bonjour?`) for native word timing while its raw detokenized text keeps a space before that punctuation (`bonjour ?`). The strict lookup returned `ERROR` for the whole window; the no-replay session then latched its failure and kept only the prefix.
+
+**Prevent recurrence.** Align each native timing word to the raw transcript while ignoring whitespace *inside the word*: every non-whitespace character must match in order, every skipped leading character must be non-alphanumeric, and trailing alphanumeric text still fails. Keep the original raw slice (including its separator spacing) in the emitted timed text so word boundaries and punctuation spacing survive `parse_timed_words` and `WindowText::candidate_words`. Do not solve this by retrying or replaying a failed live window; the session stays latched and no-replay.
+
+**Verify.** `crates/local-asr/src/bin/utterlane-speech-worker/ownership.rs` (`native_words_align_when_the_raw_transcript_spaces_punctuation_apart`, `native_word_alignment_accepts_unicode_spaces_before_punctuation`, `whitespace_tolerant_alignment_still_refuses_missing_or_extra_words`). Model-backed reproduction with a packaged fixed worker and `PcmSink::new_with_live(..., LiveJoinMode::MobileTimestamp)` on the affected 30.78 s 48 kHz stereo WAV completed all windows, reported no live warning, and emitted the pending tail through the end.
+
 ## Streaming transcription must never replay committed audio from frame zero
 
 **Symptoms.** After a live join conflict, a worker `ERROR`, malformed timed words, cancellation or Stop, Desktop could silently restart transcription over the whole saved recording, inflating Stop-to-result time and hiding the original failure. Historical gap durations were also inflated threefold when 48 kHz stereo journal samples were treated as recognition frames instead of being converted to the 16 kHz mono clock.
