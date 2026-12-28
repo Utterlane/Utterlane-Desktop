@@ -1413,7 +1413,11 @@ impl JobStore {
     pub fn pending_imports(&self) -> io::Result<HashMap<ImportReference, Job>> {
         let mut pending = HashMap::new();
         for job in self.list()? {
-            if !matches!(job.source, JobSource::File(_)) || job.status == JobStatus::Completed {
+            // A re-transcription child shares its original file's reference but belongs to its History root, not to the user's pending import queue. Even a failed or cancelled child must never shadow a fresh selection of the same external file.
+            if !matches!(job.source, JobSource::File(_))
+                || job.audio_parent.is_some()
+                || job.status == JobStatus::Completed
+            {
                 continue;
             }
             if job.status == JobStatus::DamagedResult
@@ -2599,11 +2603,9 @@ impl JobStore {
             && let Some(timing) = retention::read_import_timing(&self.root, id, unix_now()?)?
             && timing.binds(&plain.raw)
         {
-            let original = manifest
-                .import_reference()
-                .ok_or_else(|| invalid("Expected a verified file import."))?;
-            let mut segments =
-                timing.label(&original, &plain.raw, speaker_model, &self.cancellation)?;
+            let mut segments = self.with_import_label_audio(&manifest, &dir, |original| {
+                timing.label(original, &plain.raw, speaker_model, &self.cancellation)
+            })?;
             if let Some(observe) = progress {
                 observe(1, 1);
             }
@@ -2624,6 +2626,33 @@ impl JobStore {
         Err(invalid(
             "Speaker labels require verified word timing from this result's speech decode.",
         ))
+    }
+
+    /// Resolve the verified audio source belonging to an import or recovered-take job. File imports use their own verified reference; recovered-take versions reuse the journal stamps or retained archive pinned in their manifest, with verification before and after the caller's read.
+    fn with_import_label_audio<T>(
+        &self,
+        manifest: &Manifest,
+        scratch: &Path,
+        read: impl FnOnce(&ImportReference) -> io::Result<T>,
+    ) -> io::Result<T> {
+        match &manifest.source {
+            JobSource::File(_) => {
+                let original = manifest
+                    .import_reference()
+                    .ok_or_else(|| invalid("Expected a verified file import."))?;
+                read(&original)
+            }
+            JobSource::RecoveredTake(take) => super::relabel::with_relabel_audio(
+                self,
+                take,
+                manifest.relabel_audio.as_ref(),
+                scratch,
+                read,
+            ),
+            JobSource::Take(_) => Err(invalid(
+                "Speaker labels require a verified file import or retained take audio.",
+            )),
+        }
     }
 
     fn publish_speaker_segments(
@@ -2944,6 +2973,30 @@ impl JobStore {
                     None,
                     Some(audio),
                 )
+            }
+            JobSource::RecoveredTake(_) => {
+                // Re-transcription versions and fresh take relabel jobs already own a verified speech clock. Label in place from that timing and the exact retained audio recorded on this job instead of creating another version.
+                match retention::read_import_timing(&self.root, id, unix_now()?) {
+                    Ok(Some(timing)) if timing.binds(&plain.raw) => {}
+                    Ok(_) => {
+                        return Err(invalid(
+                            "Speaker labels require this job's verified word timing.",
+                        ));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        return Err(invalid(
+                            "Speaker labels require this job's verified word timing.",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+                self.with_import_label_audio(&parent, &dir, |_| Ok(()))?;
+                return Ok(None);
             }
             _ => return Ok(None),
         };
@@ -3481,3 +3534,145 @@ fn current_selection_for_retry(
 
 #[allow(dead_code)]
 fn _keep_rate_estimate(_: RateEstimate) {}
+
+#[cfg(test)]
+mod relabel_source_tests {
+    use super::*;
+    use crate::transcription::ImportTiming;
+    use std::io::Write;
+
+    fn sample_wav() -> Vec<u8> {
+        let data = [10u8, 0, 20, 0];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    #[test]
+    fn take_retranscription_child_labels_from_verified_retained_audio_and_timing() {
+        let app = tempfile::tempdir().unwrap();
+        let root = app.path();
+        let store = JobStore::open(root).unwrap();
+        let now = unix_now().unwrap();
+        let root_id = "take-dictation-child-label";
+        let child_id = "file-transcribe-child-label";
+        fs::create_dir_all(root.join("transcription-jobs").join(root_id)).unwrap();
+        let parent_dir = retention::managed_dir(root, root_id).unwrap();
+        let parent_policy = RetentionPolicy {
+            text: Some(retention::RetentionWindow::OneHour),
+            audio: Some(retention::RetentionWindow::OneHour),
+            audio_format: retention::AudioFormat::Wav,
+            import_max_seconds: None,
+            import_max_mb: None,
+        };
+        retention::publish_result(
+            root,
+            root_id,
+            parent_policy,
+            now,
+            &JobResult {
+                raw: "parent words".into(),
+                corrected: "Parent words.".into(),
+                recovery_warning: None,
+            },
+        )
+        .unwrap();
+        let wav = sample_wav();
+        retention::archive_live_track(root, root_id, 0, now, |out| out.write_all(&wav)).unwrap();
+        let track_path = parent_dir.join("track-0.wav");
+        let version = ImportReference::inspect(
+            crate::transcription::checked_path_for_import(&track_path).unwrap(),
+        )
+        .unwrap()
+        .version()
+        .cloned()
+        .unwrap();
+        let child_policy = RetentionPolicy {
+            text: Some(retention::RetentionWindow::OneHour),
+            audio: None,
+            audio_format: retention::AudioFormat::Wav,
+            import_max_seconds: None,
+            import_max_mb: None,
+        };
+        let manifest = Manifest {
+            source: JobSource::RecoveredTake("dictation-child-label".into()),
+            selection: EngineSelection {
+                executable: root.join("engine.exe"),
+                model: root.join("model.gguf"),
+                language: None,
+                resources: Default::default(),
+            },
+            retention: Some(child_policy.for_import()),
+            import_version: None,
+            import_duration: None,
+            import_cancelled: false,
+            relabel_speaker_model: None,
+            speaker_intent: None,
+            speaker_request_generation: 0,
+            relabel_parent: None,
+            relabel_audio: Some(super::super::relabel::RelabelAudio::Archive(version.clone())),
+            audio_parent: Some(root_id.to_owned()),
+            primary_timing: None,
+            playback_tracks: Vec::new(),
+            one_speaker: false,
+            streamed_live: false,
+            capture_warning: None,
+        };
+        let child_dir = root.join("transcription-jobs").join(child_id);
+        fs::create_dir_all(&child_dir).unwrap();
+        publish(&child_dir, "job.json", &manifest, false).unwrap();
+        let plain = JobResult {
+            raw: "hello".into(),
+            corrected: "Hello.".into(),
+            recovery_warning: None,
+        };
+        retention::publish_result(root, child_id, child_policy, now, &plain).unwrap();
+        let timing = ImportTiming {
+            clock: crate::transcription::ImportClock::Wav { rate: 16_000 },
+            frames: 2,
+            pcm_sha256: [0; 32],
+            words: vec![(0, Some(2), "hello".into())],
+        };
+        retention::publish_import_timing(root, child_id, now, &timing).unwrap();
+
+        let refreshed = store
+            .enqueue_speaker_relabel(
+                child_id,
+                None,
+                parent_policy,
+                &root.join("speaker.gguf"),
+                None,
+            )
+            .unwrap();
+        assert!(
+            refreshed.is_none(),
+            "a timed re-transcription child labels in place instead of creating another version"
+        );
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(child_dir.join("job.json")).unwrap()).unwrap();
+        store
+            .with_import_label_audio(&manifest, &child_dir, |reference| {
+                assert_eq!(
+                    fs::canonicalize(reference.path()).unwrap(),
+                    fs::canonicalize(&track_path).unwrap()
+                );
+                assert_eq!(reference.version(), Some(&version));
+                assert_eq!(fs::read(reference.path()).unwrap(), wav);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.list().unwrap().len(), 1, "in-place labeling must not add a job");
+    }
+}

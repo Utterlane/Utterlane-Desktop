@@ -130,6 +130,8 @@ pub struct RetainedStatus {
     pub completed: bool,
     pub has_text: bool,
     pub audio_tracks: Vec<u16>,
+    /// True when an `audio-expired` marker already authorizes removing leftover receipt-owned audio files.
+    pub audio_cleanup_pending: bool,
     /// True only while a retained transcript is explicitly pinned against expiry.
     pub text_pinned: bool,
     /// True only while a retained audio track is explicitly pinned against expiry.
@@ -547,7 +549,9 @@ pub(crate) fn publish_result_with_status(
     policy.validate()?;
     let policy = if id.starts_with("file-") { policy.for_import() } else { policy };
     initialize(&dir, id, policy, now, false)?;
+    // Complete-receipt writers always take text.lock before audio.lock. Holding both for the whole read-modify-write prevents a concurrent pin or completion update from being discarded by another full receipt.json replacement.
     let _guard = writer(&dir, "text.lock")?;
+    let _audio_guard = writer(&dir, "audio.lock")?;
     if exists(&dir.join("completed"), false)? {
         return Ok(false);
     }
@@ -560,13 +564,11 @@ pub(crate) fn publish_result_with_status(
         receipt.awaiting_text = false;
     }
     receipt.policy.restrict(policy);
-    let _audio_guard = if old.audio != receipt.policy.audio {
-        let guard = writer(&dir, "audio.lock")?;
-        if !receipt.allows_audio(&dir,now)? {
-            expire_audio(&dir,receipt.policy.audio_format)?;
-        }
-        Some(guard)
-    } else { None };
+    if old.audio != receipt.policy.audio
+        && !receipt.allows_audio(&dir, now)?
+    {
+        expire_audio(&dir, receipt.policy.audio_format)?;
+    }
     let keep_text = receipt.text_available(receipt.policy.text, now)
         && !exists(&dir.join(TEXT_TOMBSTONE), false)?
         && !result.corrected.trim().is_empty();
@@ -636,6 +638,16 @@ fn tracks(dir: &Path, format: AudioFormat) -> io::Result<Vec<u16>> {
     Ok(tracks)
 }
 
+/// The `audio-expired` marker authorizes cleanup even when a later pin or receipt narrowing would otherwise hide or skip the remaining audio files. Only actual leftovers count.
+fn pending_audio_cleanup(dir: &Path, format: AudioFormat) -> io::Result<bool> {
+    if !exists(&dir.join("audio-expired"), false)? {
+        return Ok(false);
+    }
+    Ok(exists(&dir.join("audio.part"), false)?
+        || (format == AudioFormat::M4aAacLc && exists(&dir.join("descriptor.part"), false)?)
+        || !track_entries(dir, format)?.is_empty())
+}
+
 /// Additional receipt evidence for recovery without changing the public asset status returned by `status`.
 #[cfg(feature = "workspace-ui")]
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -681,12 +693,14 @@ pub fn status_with_consent(root: &Path, id: &str, now: u64) -> io::Result<Option
     } else {
         vec![]
     };
+    let audio_cleanup_pending = pending_audio_cleanup(&dir, r.policy.audio_format)?;
     let audio_pinned = !audio_tracks.is_empty() && r.audio_pinned;
     let assets = RetainedStatus {
         completed,
         has_text,
         text_pinned: has_text && r.text_pinned,
         audio_tracks,
+        audio_cleanup_pending,
         audio_pinned,
         next_expiry: [
             (!r.awaiting_text).then(|| r.text_deadline(r.policy.text)).flatten(),
@@ -988,6 +1002,7 @@ pub fn set_text_pinned(root: &Path, id: &str, pinned: bool, now: u64) -> io::Res
         ));
     }
     let _guard = writer(&dir, "text.lock")?;
+    let _audio_guard = writer(&dir, "audio.lock")?;
     let mut receipt = read_receipt(&dir, id)?.ok_or_else(|| invalid("Missing retention receipt."))?;
     if !exists(&dir.join("completed"), false)? {
         return Err(io::Error::new(
@@ -1020,7 +1035,8 @@ pub fn set_audio_pinned(root: &Path, id: &str, pinned: bool, now: u64) -> io::Re
             "This job has no managed audio receipt.",
         ));
     }
-    let _guard = writer(&dir, "audio.lock")?;
+    let _guard = writer(&dir, "text.lock")?;
+    let _audio_guard = writer(&dir, "audio.lock")?;
     let mut receipt = read_receipt(&dir, id)?.ok_or_else(|| invalid("Missing retention receipt."))?;
     if receipt.audio_pinned == pinned {
         return Ok(());
@@ -1052,9 +1068,11 @@ pub fn delete_audio(root: &Path, id: &str) -> io::Result<()> {
     }
     let _guard = writer(&dir, "audio.lock")?;
     let receipt = read_receipt(&dir, id)?.ok_or_else(|| invalid("Missing retention receipt."))?;
-    if (receipt.audio_published.is_none() && !exists(&dir.join("completed"), false)?)
-        || receipt.policy.audio.is_none()
-        || tracks(&dir, receipt.policy.audio_format)?.is_empty()
+    let cleanup_pending = pending_audio_cleanup(&dir, receipt.policy.audio_format)?;
+    if !cleanup_pending
+        && ((receipt.audio_published.is_none() && !exists(&dir.join("completed"), false)?)
+            || receipt.policy.audio.is_none()
+            || tracks(&dir, receipt.policy.audio_format)?.is_empty())
     {
         return Err(io::Error::other("Audio is no longer retained."));
     }
@@ -1097,7 +1115,8 @@ pub fn expire(root: &Path, id: &str, now: u64) -> io::Result<()> {
     let text_due = !r.text_pinned
         && !r.awaiting_text
         && r.text_deadline(r.policy.text).is_some_and(|end| now >= end);
-    let audio_due = !r.audio_pinned && r.audio_deadline().is_some_and(|end| now >= end);
+    let audio_due = (!r.audio_pinned && r.audio_deadline().is_some_and(|end| now >= end))
+        || pending_audio_cleanup(&dir, r.policy.audio_format)?;
     let text = (|| -> io::Result<()> {
         // A tombstone also covers explicit deletion, even when the original text policy was Forever.
         if !text_due && !exists(&dir.join(TEXT_TOMBSTONE), false)? {
@@ -1176,5 +1195,100 @@ mod tests {
         delete_transcript(root, id).unwrap();
         assert_eq!(fs::read(result).unwrap(), legacy_result);
         assert_eq!(fs::read(labels).unwrap(), b"unclassified legacy sidecar");
+    }
+
+    #[test]
+    fn audio_pin_survives_first_text_publication_and_receipt_writers_hold_both_locks() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let app = tempfile::tempdir().unwrap();
+        let root = app.path();
+        let id = "take-audio-first-pin";
+        fs::create_dir_all(root.join("transcription-jobs").join(id)).unwrap();
+        let dir = managed_dir(root, id).unwrap();
+        let policy = RetentionPolicy {
+            text: Some(RetentionWindow::OneHour),
+            audio: Some(RetentionWindow::OneHour),
+            audio_format: AudioFormat::Wav,
+            import_max_seconds: None,
+            import_max_mb: None,
+        };
+        initialize(&dir, id, policy, 100, true).unwrap();
+        archive_live_track(root, id, 0, 100, |out| out.write_all(b"audio")).unwrap();
+        set_audio_pinned(root, id, true, 101).unwrap();
+
+        // First-text publication is a complete-receipt writer: it must wait for the audio lock instead of racing an audio pin and replacing receipt.json with a stale copy. A sequential regression also proves the pin survives.
+        let guard = writer(&dir, "audio.lock").unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_root = root.to_owned();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let result = publish_result_with_status(
+                &worker_root,
+                "take-audio-first-pin",
+                policy,
+                102,
+                &JobResult {
+                    raw: "first text".into(),
+                    corrected: "First text.".into(),
+                    recovery_warning: None,
+                },
+            );
+            done_tx.send(result).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "first-text publication must wait for audio.lock"
+        );
+        drop(guard);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap());
+        worker.join().unwrap();
+        let after_publish = status(root, id, 110).unwrap().unwrap();
+        assert!(after_publish.has_text && after_publish.audio_tracks == [0]);
+        assert!(after_publish.audio_pinned, "first-text publication must preserve the audio pin");
+
+        // A transcript pin also rewrites the complete receipt and therefore waits for audio.lock.
+        let guard = writer(&dir, "audio.lock").unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_root = root.to_owned();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let result = set_text_pinned(&worker_root, "take-audio-first-pin", true, 120);
+            done_tx.send(result).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "transcript pin writes must wait for audio.lock"
+        );
+        drop(guard);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        worker.join().unwrap();
+        assert!(status(root, id, 120).unwrap().unwrap().text_pinned);
+
+        // An audio pin waits for text.lock in the same order, so no pair of complete-receipt writers can observe each other's stale fields.
+        let guard = writer(&dir, "text.lock").unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_root = root.to_owned();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let result = set_audio_pinned(&worker_root, "take-audio-first-pin", false, 121);
+            done_tx.send(result).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "audio pin writes must wait for text.lock"
+        );
+        drop(guard);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        worker.join().unwrap();
+        let after_unpin = status(root, id, 121).unwrap().unwrap();
+        assert!(after_unpin.text_pinned && !after_unpin.audio_pinned);
     }
 }

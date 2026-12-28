@@ -903,6 +903,51 @@ fn audio_deletion_resumes_an_interrupted_expired_cleanup() {
     assert!(status.audio_tracks.is_empty() && status.has_text);
 }
 
+#[test]
+fn pinned_audio_cleanup_resumes_from_expired_marker_and_explicit_delete_overrides_pin() {
+    for explicit in [false, true] {
+        let app = tempfile::tempdir().unwrap();
+        let root = app.path();
+        let id = if explicit { "take-pinned-pending-delete" } else { "take-pinned-pending-expire" };
+        let dir = job(root, id);
+        let policy = Settings {
+            keep_history: true,
+            keep_audio: true,
+            text_retention: RetentionWindow::OneHour,
+            audio_retention: RetentionWindow::OneHour,
+            audio_format: retention::AudioFormat::Wav,
+            ..Default::default()
+        }
+        .retention_policy();
+        retention::publish_result(root, id, policy, 100, &result()).unwrap();
+        for track in [0u8, 1u8] {
+            retention::archive_live_track(root, id, u16::from(track), 100, |out| {
+                out.write_all(&[track])
+            })
+            .unwrap();
+        }
+        retention::set_audio_pinned(root, id, true, 101).unwrap();
+        // Simulate an interrupted explicit cleanup that wrote the marker before unlinking.
+        fs::write(dir.join("retention-v1/audio-expired"), b"").unwrap();
+        let status = retention::status(root, id, 102).unwrap().unwrap();
+        assert!(status.audio_tracks.is_empty() && !status.audio_pinned);
+        assert!(status.audio_cleanup_pending, "leftover receipt-owned tracks are pending cleanup");
+        if explicit {
+            retention::delete_audio(root, id).unwrap();
+            assert!(retention::delete_audio(root, id).is_err());
+        } else {
+            retention::expire(root, id, 102).unwrap();
+        }
+        for track in [0u8, 1u8] {
+            assert!(!dir.join(format!("retention-v1/track-{track}.wav")).exists());
+        }
+        let status = retention::status(root, id, 103).unwrap().unwrap();
+        assert!(!status.audio_cleanup_pending);
+        assert!(status.has_text && status.audio_tracks.is_empty());
+        assert!(dir.join("retention-v1/audio-expired").is_file());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn audio_deletion_waits_for_a_closing_playback_handle() {
