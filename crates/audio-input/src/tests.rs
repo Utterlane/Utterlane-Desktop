@@ -13,20 +13,22 @@ fn group_stop_signals_both_actual_input_workers_before_waiting_for_a_stalled_dra
     let (entered, writing) = mpsc::channel();
     let (finished, completion) = mpsc::channel();
     let ends = finished.clone();
+    let first_block = vec![12i16; BLOCK_SAMPLES];
+    let expected_first = first_block.clone();
     let first = launch_timed(
-        |mut producer| {
+        move |mut producer| {
             producer
                 .state
                 .endpoint_name
                 .set("Synthetic primary".into())
                 .unwrap();
-            producer.push(STEREO, &[12i16, -12]);
+            producer.push(STEREO, &first_block);
             Ok(producer)
         },
         move |format, data, at, name| {
             assert_eq!(name, Some("Synthetic primary"));
             assert!(at <= Instant::now());
-            assert_eq!((format, data), (STEREO, &[12i16, -12][..]));
+            assert_eq!((format, data), (STEREO, expected_first.as_slice()));
             entered.send(()).unwrap();
             held.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(())
@@ -54,11 +56,11 @@ fn group_stop_signals_both_actual_input_workers_before_waiting_for_a_stalled_dra
         (2, 2, None)
     );
     hold.send(()).unwrap();
-    assert_eq!(first.stop(), Ok(1));
+    assert_eq!(first.stop(), Ok((BLOCK_SAMPLES / 2) as u64));
     assert_eq!(second.stop(), Ok(2));
     assert_eq!(
         completion.recv_timeout(Duration::from_secs(5)).unwrap(),
-        (1, 1, None)
+        (1, (BLOCK_SAMPLES / 2) as u64, None)
     );
 }
 
@@ -69,8 +71,6 @@ fn hud_measures_accepted_pcm_in_fixed_time_windows_across_callbacks_and_channels
         sample_rate: 160,
         channels: 2,
     };
-    let (entered, waiting) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
     let session = launch(
         move |mut input| {
             input.push(format, &[0i16; 8]);
@@ -80,19 +80,15 @@ fn hud_measures_accepted_pcm_in_fixed_time_windows_across_callbacks_and_channels
             input.push(format, &[5i16; 8]);
             Ok(input)
         },
-        move |_, samples| {
-            if samples[0] == 5 {
-                entered.send(()).unwrap();
-                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
-            }
-            Ok(())
-        },
+        |_, _| Ok(()),
     )
     .unwrap();
-    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
-    // Silence, half scale (-6.02 dBFS) and full scale, on the -60..0 dBFS display scale.
-    assert_eq!(session.levels(), [0, 90, 100]);
-    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while session.accepted_frames() < 16 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Silence, half scale (-6.02 dBFS), full scale, and near silence on the -60..0 dBFS display scale.
+    assert_eq!(session.levels(), [0, 90, 100, 0]);
     assert_eq!(session.stop(), Ok(16));
 }
 
@@ -161,8 +157,9 @@ fn stalled_meter_reader_does_not_block_audio_acknowledgment() {
                     sample_rate: 160,
                     channels: 1,
                 };
-                input.push(format, &[i16::MIN; 4]);
-                input.push(format, &[0; 4]);
+                // 50 ms per callback flushes each as its own block.
+                input.push(format, &[i16::MIN; 8]);
+                input.push(format, &[0; 8]);
                 input
             });
             Ok(source)
@@ -178,7 +175,7 @@ fn stalled_meter_reader_does_not_block_audio_acknowledgment() {
     );
     assert_eq!(write_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
     drop(reader);
-    assert_eq!(session.stop(), Ok(8));
+    assert_eq!(session.stop(), Ok(16));
 }
 
 #[test]
@@ -196,10 +193,10 @@ fn stop_drains_converted_frames_with_the_stream_format() {
     assert_eq!(session.stop().unwrap(), 4);
     assert_eq!(
         rx.into_iter().collect::<Vec<_>>(),
-        [
-            (STEREO, vec![-32_768, 32_767, 0, -16_384]),
-            (STEREO, vec![16_384, -16_384, 32_767, -32_768]),
-        ]
+        [(
+            STEREO,
+            vec![-32_768, 32_767, 0, -16_384, 16_384, -16_384, 32_767, -32_768]
+        )]
     );
 }
 
@@ -209,7 +206,7 @@ fn pending_write_is_not_ready_and_failed_write_is_not_acknowledged() {
     let (release, blocked) = mpsc::channel();
     let session = launch(
         |mut input| {
-            input.push(STEREO, &[1i16, 2]);
+            input.push(STEREO, &vec![1i16; BLOCK_SAMPLES]);
             Ok(input)
         },
         move |_, _| {
@@ -237,7 +234,7 @@ fn overflow_is_terminal_and_queued_prefix_is_still_delivered() {
     let session = launch(
         |mut input| {
             for n in 0..(BLOCK_COUNT + 2) {
-                input.push(STEREO, &[n as i16, -(n as i16)]);
+                input.push(STEREO, &vec![n as i16; BLOCK_SAMPLES]);
             }
             Ok(input)
         },
@@ -256,8 +253,9 @@ fn overflow_is_terminal_and_queued_prefix_is_still_delivered() {
     assert_eq!(session.stop(), Err(InputError::Overrun));
     let prefix: Vec<_> = received.into_iter().collect();
     assert_eq!(prefix.len(), BLOCK_COUNT);
-    for (n, frame) in prefix.iter().enumerate() {
-        assert_eq!(frame, &[n as i16, -(n as i16)]);
+    for (n, block) in prefix.iter().enumerate() {
+        assert_eq!(block.len(), BLOCK_SAMPLES);
+        assert!(block.iter().all(|&sample| sample == n as i16));
     }
 }
 
@@ -306,7 +304,8 @@ fn stalled_writer_measures_the_unacknowledged_pcm_tail() {
         pending,
         drained.into_iter().map(|frames| frames as u64).sum::<u64>()
     );
-    assert!(pending > 0 && pending * 4 <= 512 * 1024);
+    let capacity_bytes = (BLOCK_COUNT * BLOCK_SAMPLES * 2) as u64;
+    assert!(pending > 0 && pending * 4 <= capacity_bytes);
     println!(
         "Stalled storage: {pending} unacknowledged frames, {:.3} s at 48 kHz stereo; device buffers excluded.",
         pending as f64 / 48_000.0
@@ -403,14 +402,14 @@ fn ready_counts_only_accepted_frames_and_does_not_hide_a_later_storage_failure()
     let (release, blocked) = mpsc::channel();
     let session = launch(
         |mut input| {
-            input.push(STEREO, &[1i16, -1, 2, -2]);
-            input.push(STEREO, &[3i16, -3]);
-            input.push(STEREO, &[4i16, -4]);
+            input.push(STEREO, &vec![1i16; BLOCK_SAMPLES]);
+            input.push(STEREO, &vec![3i16; BLOCK_SAMPLES]);
+            input.push(STEREO, &vec![4i16; BLOCK_SAMPLES]);
             Ok(input)
         },
-        move |_, samples| match samples {
-            [1, -1, 2, -2] => Ok(()),
-            [3, -3] => {
+        move |_, samples| match samples[0] {
+            1 => Ok(()),
+            3 => {
                 entered.send(()).unwrap();
                 blocked.recv_timeout(Duration::from_secs(3)).unwrap();
                 Err("storage disconnected".into())
@@ -421,7 +420,7 @@ fn ready_counts_only_accepted_frames_and_does_not_hide_a_later_storage_failure()
     .unwrap();
     writing.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(session.status(), InputStatus::Ready);
-    assert_eq!(session.accepted_frames(), 2);
+    assert_eq!(session.accepted_frames(), (BLOCK_SAMPLES / 2) as u64);
     release.send(()).unwrap();
     assert_eq!(
         session.stop(),
@@ -485,14 +484,15 @@ fn integer_and_float_native_depths_have_the_same_center_and_full_scale() {
     )
     .unwrap();
     assert_eq!(session.stop(), Ok(24));
-    let mut depths = received.into_iter();
+    let samples: Vec<i16> = received.into_iter().flatten().collect();
+    let mut expected = Vec::new();
     for _ in 0..2 {
-        assert_eq!(depths.next(), Some(vec![-32_768, 0, 32_512]));
+        expected.extend([-32_768, 0, 32_512]);
     }
-    assert_eq!(
-        depths.collect::<Vec<_>>(),
-        vec![vec![-32_768, 0, 32_767]; 6]
-    );
+    for _ in 0..6 {
+        expected.extend([-32_768, 0, 32_767]);
+    }
+    assert_eq!(samples, expected);
 }
 
 #[test]
@@ -566,7 +566,7 @@ fn stop_releases_source_before_waiting_for_storage_and_includes_final_callback()
     assert_eq!(drain.join().unwrap(), Ok(2));
     assert_eq!(
         writes.into_iter().collect::<Vec<_>>(),
-        [vec![1, -1], vec![2, -2]]
+        [vec![1, -1, 2, -2]]
     );
 }
 
@@ -587,5 +587,248 @@ fn native_teardown_panic_does_not_detach_the_writer_or_mask_its_error() {
     assert_eq!(
         session.stop(),
         Err(InputError::Consumer("storage failed".into()))
+    );
+}
+
+#[test]
+fn small_callbacks_are_coalesced_into_bounded_blocks_in_order() {
+    let format = InputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let callback_frames = 480usize;
+    let callback_samples = callback_frames * 2;
+    let callbacks = 200usize; // 2 s of 10 ms device callbacks
+    let (out, blocks) = mpsc::channel();
+    let session = launch(
+        move |mut input| {
+            let epoch = Instant::now();
+            let mut pcm = vec![0i16; callback_samples];
+            for index in 0..callbacks {
+                let base = index * callback_samples;
+                for (offset, sample) in pcm.iter_mut().enumerate() {
+                    *sample = ((base + offset) % 30_000) as i16;
+                }
+                input.push_at(
+                    format,
+                    &pcm,
+                    epoch + Duration::from_millis(index as u64 * 10),
+                );
+            }
+            Ok(input)
+        },
+        move |_, samples| out.send(samples.to_vec()).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert_eq!(session.stop(), Ok((callbacks * callback_frames) as u64));
+    let blocks: Vec<Vec<i16>> = blocks.into_iter().collect();
+    assert!(!blocks.is_empty());
+    assert!(
+        blocks.len() <= 50,
+        "coalescing must reduce 200 callbacks to full blocks, got {} blocks",
+        blocks.len()
+    );
+    assert!(blocks.iter().all(|block| {
+        block.len() <= super::BLOCK_SAMPLES && block.len() % 2 == 0
+    }));
+    let flat: Vec<i16> = blocks.into_iter().flatten().collect();
+    let expected: Vec<i16> = (0..callbacks * callback_samples)
+        .map(|sample| (sample % 30_000) as i16)
+        .collect();
+    assert_eq!(flat, expected);
+}
+
+#[test]
+fn five_seconds_of_small_callbacks_resist_a_consumer_stall() {
+    let format = InputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let callback_frames = 480usize;
+    let callback_samples = callback_frames * 2;
+    let callbacks = 500usize; // 5 s of 10 ms device callbacks
+    let (entered, waiting) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (out, blocks) = mpsc::channel();
+    let mut wait = Some(blocked);
+    let session = launch(
+        move |mut input| {
+            let epoch = Instant::now();
+            let mut pcm = vec![0i16; callback_samples];
+            for index in 0..callbacks {
+                let base = index * callback_samples;
+                for (offset, sample) in pcm.iter_mut().enumerate() {
+                    *sample = ((base + offset) % 30_000) as i16;
+                }
+                input.push_at(
+                    format,
+                    &pcm,
+                    epoch + Duration::from_millis(index as u64 * 10),
+                );
+                if input.state.error().is_some() {
+                    break;
+                }
+            }
+            Ok(input)
+        },
+        move |_, samples| {
+            if let Some(wait) = wait.take() {
+                entered.send(()).map_err(|e| e.to_string())?;
+                wait.recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+            }
+            out.send(samples.to_vec()).map_err(|e| e.to_string())
+        },
+    )
+    .unwrap();
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stalled_status = session.status();
+    release.send(()).unwrap();
+    let result = session.stop();
+    assert_eq!(
+        stalled_status,
+        InputStatus::Starting,
+        "the consumer is deliberately stalled on the first block"
+    );
+    assert_eq!(result, Ok((callbacks * callback_frames) as u64));
+    let flat: Vec<i16> = blocks.into_iter().flatten().collect();
+    let expected: Vec<i16> = (0..callbacks * callback_samples)
+        .map(|sample| (sample % 30_000) as i16)
+        .collect();
+    assert_eq!(flat, expected);
+}
+
+#[test]
+fn partial_coalesced_block_flushes_all_samples_on_stop() {
+    let format = InputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let callback_frames = 480usize;
+    let callback_samples = callback_frames * 2;
+    let callbacks = 7usize;
+    let (out, blocks) = mpsc::channel();
+    let session = launch(
+        move |mut input| {
+            let epoch = Instant::now();
+            let mut pcm = vec![0i16; callback_samples];
+            for index in 0..callbacks {
+                pcm.fill((index + 1) as i16);
+                input.push_at(
+                    format,
+                    &pcm,
+                    epoch + Duration::from_millis(index as u64 * 10),
+                );
+            }
+            Ok(input)
+        },
+        move |_, samples| out.send(samples.to_vec()).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert_eq!(session.stop(), Ok((callbacks * callback_frames) as u64));
+    let blocks: Vec<Vec<i16>> = blocks.into_iter().collect();
+    assert_eq!(blocks.len(), 2, "one full block and one flushed tail");
+    let flat: Vec<i16> = blocks.into_iter().flatten().collect();
+    let expected: Vec<i16> = (1..=callbacks)
+        .flat_map(|value| std::iter::repeat_n(value as i16, callback_samples))
+        .collect();
+    assert_eq!(flat, expected);
+}
+
+#[test]
+fn format_change_flushes_pending_audio_for_both_formats() {
+    let first = InputFormat {
+        sample_rate: 44_100,
+        channels: 2,
+    };
+    let second = InputFormat {
+        sample_rate: 48_000,
+        channels: 1,
+    };
+    let (out, blocks) = mpsc::channel();
+    let session = launch(
+        move |mut input| {
+            input.push_at(first, &[1i16, 2, 3, 4], Instant::now());
+            input.push_at(second, &[5i16, 6], Instant::now());
+            Ok(input)
+        },
+        move |format, samples| {
+            out.send((format, samples.to_vec()))
+                .map_err(|e| e.to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(session.stop(), Ok(4));
+    let blocks: Vec<_> = blocks.into_iter().collect();
+    assert_eq!(
+        blocks,
+        vec![(first, vec![1, 2, 3, 4]), (second, vec![5, 6])]
+    );
+}
+
+#[test]
+fn ring_capacity_is_time_sized_for_small_device_callbacks() {
+    let format = InputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let callback_frames = 480usize;
+    let callback_samples = callback_frames * 2;
+    let (entered, waiting) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (out, drained) = mpsc::channel();
+    let (ended, result) = mpsc::channel();
+    let mut wait = Some(blocked);
+    let session = launch_timed(
+        move |mut input| {
+            let epoch = Instant::now();
+            let pcm = vec![1i16; callback_samples];
+            for index in 0..2000 {
+                input.push_at(
+                    format,
+                    &pcm,
+                    epoch + Duration::from_millis(index as u64 * 10),
+                );
+                if input.state.error().is_some() {
+                    break;
+                }
+            }
+            Ok(input)
+        },
+        move |_, samples, _, _| {
+            if let Some(wait) = wait.take() {
+                entered.send(()).map_err(|e| e.to_string())?;
+                wait.recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+            }
+            out.send(samples.len()).map_err(|e| e.to_string())
+        },
+        move |frames, error| {
+            ended.send((frames, error.cloned())).unwrap();
+        },
+    )
+    .unwrap();
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stalled_status = session.status();
+    release.send(()).unwrap();
+    let stop = session.stop();
+    assert_eq!(
+        stalled_status,
+        InputStatus::Failed(InputError::Overrun),
+        "the ring must eventually stop a permanently stalled consumer"
+    );
+    assert_eq!(stop, Err(InputError::Overrun));
+    let (accepted, error) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(error, Some(InputError::Overrun));
+    let drained_frames: u64 = drained.into_iter().map(|samples| (samples / 2) as u64).sum();
+    assert_eq!(accepted, drained_frames);
+    assert!(
+        accepted >= 5 * 48_000,
+        "expected at least five seconds of 48 kHz stereo buffering, got {:.2} s",
+        accepted as f64 / 48_000.0
+    );
+    assert!(
+        accepted * 4 <= 2 * 1024 * 1024,
+        "the ring stays bounded to 2 MiB of PCM"
     );
 }

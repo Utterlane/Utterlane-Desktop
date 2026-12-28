@@ -2,7 +2,7 @@ mod common;
 use capture_store::{PcmFormat, Record, Recovered, State, Store, Tail};
 use common::Sandbox;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -36,6 +36,43 @@ fn ordinary_capture_passes_thirty_seconds_and_first_part_rotation() {
         Ok(())
     }).unwrap();
     assert_eq!(blocks, 150);
+}
+
+#[test]
+fn coalesced_blocks_rotate_while_a_follower_and_recovery_preserve_every_sample() {
+    let root = Sandbox::new();
+    let store = Store::open(&root.0).unwrap();
+    let format = PcmFormat { sample_rate: 1_000, channels: 2 };
+    let mut capture = store.start("coalesced-parts", format).unwrap();
+    let mut expected = vec![7i16, 8];
+    capture.append_pcm(&expected).unwrap();
+    let mut follower = capture.follow_pcm();
+    for value in 0..62i16 {
+        // One coalesced 4096-sample stereo block, the full audio-input block size.
+        let block = vec![value; 4096];
+        expected.extend_from_slice(&block);
+        capture.append_pcm(&block).unwrap();
+    }
+    capture.finish().unwrap();
+    let expected_bytes: Vec<u8> = expected.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut followed = Vec::new();
+    follower.read_to_end(&mut followed).unwrap();
+    assert_eq!(followed, expected_bytes);
+    assert!(capture_store::part_files(&root.0, "coalesced-parts").unwrap().len() >= 3);
+    let mut recovered = store.recover("coalesced-parts").unwrap();
+    let summary = recovered.summary();
+    assert_eq!(
+        (summary.frames, summary.state),
+        ((expected.len() / 2) as u64, State::Completed)
+    );
+    let mut actual = Vec::new();
+    recovered.visit(|record| {
+        if let Record::Pcm(bytes) = record {
+            actual.extend_from_slice(bytes);
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(actual, expected_bytes);
 }
 
 #[test]

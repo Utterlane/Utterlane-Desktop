@@ -13,14 +13,21 @@ use status::CaptureErrors;
 
 use cpal::{FromSample, Sample};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-// 512 KiB of reusable PCM space independent of session duration. Reserve it before opening the microphone.
-const BLOCK_COUNT: usize = 64;
+// 2 MiB of reusable PCM space (256 blocks of 4096 mono samples or 8192 bytes each)
+// independent of session duration. Callbacks are coalesced into full blocks, so
+// this holds about 10.9 s at 48 kHz stereo and less only at higher sample rates.
+// Reserve it before opening the microphone.
+const BLOCK_COUNT: usize = 256;
 const BLOCK_SAMPLES: usize = 4096;
+// Flush a partial coalesced block once it holds this much captured time. Devices
+// with short callbacks normally fill a block first at 48 kHz stereo; low sample
+// rates flush earlier instead of waiting for 4096 samples of latency.
+const MAX_BLOCK_MS: u64 = 50;
 
 /// Format of the delivered, interleaved signed PCM16 samples. No resampling or channel mixing is performed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,14 +164,24 @@ struct Block {
     captured: Instant,
 }
 
+struct PendingBlock {
+    format: InputFormat,
+    samples: Vec<i16>,
+    captured: Instant,
+}
+
 struct Producer {
     state: Arc<State>,
     free: Receiver<Vec<i16>>,
     filled: SyncSender<Block>,
+    pending: Option<PendingBlock>,
 }
 
 impl Drop for Producer {
     fn drop(&mut self) {
+        // Flush a final partial block without waiting for the storage worker so
+        // the last samples are still delivered in order on stop or teardown.
+        let _ = self.send_pending();
         // Some drivers tear down delivery without reporting an error. Only the owner knows whether shutdown was requested first.
         let _ = self.state.shutdown.try_send(Shutdown::CallbackEnded);
     }
@@ -194,39 +211,88 @@ impl Producer {
         let complete = samples.len() - samples.len() % channels;
         // A callback may exceed one block. Never split a frame or wait on the storage worker from the device callback.
         let limit = BLOCK_SAMPLES - BLOCK_SAMPLES % channels;
-        for part in samples[..complete].chunks(limit) {
-            let mut pcm = match self.free.try_recv() {
-                Ok(buffer) => buffer,
-                Err(TryRecvError::Empty) => {
-                    self.state.fail(InputError::Overrun);
-                    return;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.state
-                        .fail(InputError::Consumer("consumer disconnected".into()));
-                    return;
-                }
-            };
-            pcm.clear();
-            pcm.extend(part.iter().copied().map(i16::from_sample));
-            // There are only BLOCK_COUNT buffers in existence, including this one, so the filled queue has a free slot.
+        let mut offset = 0;
+        while offset < complete {
+            if self.state.error().is_some() {
+                return;
+            }
             if self
-                .filled
-                .try_send(Block {
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.format != format)
+                && !self.send_pending()
+            {
+                return;
+            }
+            if self.pending.is_none() {
+                let mut pcm = match self.free.try_recv() {
+                    Ok(buffer) => buffer,
+                    Err(TryRecvError::Empty) => {
+                        self.state.fail(InputError::Overrun);
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        self.state
+                            .fail(InputError::Consumer("consumer disconnected".into()));
+                        return;
+                    }
+                };
+                pcm.clear();
+                self.pending = Some(PendingBlock {
                     format,
                     samples: pcm,
                     captured,
-                })
-                .is_err()
-            {
-                self.state
-                    .fail(InputError::Consumer("consumer disconnected".into()));
-                return;
+                });
+            }
+            let pending = self.pending.as_mut().expect("pending block was acquired");
+            let room = limit - pending.samples.len();
+            let count = (complete - offset).min(room);
+            pending.samples.extend(
+                samples[offset..offset + count]
+                    .iter()
+                    .copied()
+                    .map(i16::from_sample),
+            );
+            offset += count;
+            let frames = pending.samples.len() / channels;
+            let duration_reached = (frames as u128) * 1000
+                >= u128::from(format.sample_rate) * u128::from(MAX_BLOCK_MS);
+            if pending.samples.len() >= limit || duration_reached {
+                if !self.send_pending() {
+                    return;
+                }
             }
         }
         if complete != samples.len() {
             self.state
                 .fail(InputError::Input("incomplete interleaved frame".into()));
+        }
+    }
+
+    /// Move the accumulated partial block to the writer. Returns false after recording a terminal error.
+    fn send_pending(&mut self) -> bool {
+        let Some(pending) = self.pending.take() else {
+            return true;
+        };
+        if pending.samples.is_empty() {
+            return true;
+        }
+        match self.filled.try_send(Block {
+            format: pending.format,
+            samples: pending.samples,
+            captured: pending.captured,
+        }) {
+            Ok(()) => true,
+            Err(TrySendError::Disconnected(_)) => {
+                self.state
+                    .fail(InputError::Consumer("consumer disconnected".into()));
+                false
+            }
+            Err(TrySendError::Full(_)) => {
+                self.state
+                    .fail(InputError::Consumer("consumer queue full".into()));
+                false
+            }
         }
     }
 }
@@ -325,6 +391,7 @@ where
                 state: owner_state.clone(),
                 free,
                 filled,
+                pending: None,
             };
             let result = guard_native(|| {
                 let stream = open(input)?;
