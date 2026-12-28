@@ -1112,24 +1112,54 @@ pub fn expire(root: &Path, id: &str, now: u64) -> io::Result<()> {
     let Some(r) = read_receipt(&dir, id)? else {
         return Ok(());
     };
-    let text_due = !r.text_pinned
+    let text_due = (!r.text_pinned
         && !r.awaiting_text
-        && r.text_deadline(r.policy.text).is_some_and(|end| now >= end);
+        && r.text_deadline(r.policy.text).is_some_and(|end| now >= end))
+        || exists(&dir.join(TEXT_TOMBSTONE), false)?;
     let audio_due = (!r.audio_pinned && r.audio_deadline().is_some_and(|end| now >= end))
         || pending_audio_cleanup(&dir, r.policy.audio_format)?;
+    expire_planned(&dir, id, now, text_due, audio_due)
+}
+
+/// Complete an expiry attempt planned from an earlier receipt snapshot. Each phase re-reads `receipt.json` under its own asset lock so a concurrent complete-receipt writer that pinned an asset after the snapshot cannot be overwritten or have its asset deleted. The phases never nest locks: complete-receipt writers take `text.lock` then `audio.lock`, while expiry takes one lock at a time.
+fn expire_planned(
+    dir: &Path,
+    id: &str,
+    now: u64,
+    text_planned: bool,
+    audio_planned: bool,
+) -> io::Result<()> {
     let text = (|| -> io::Result<()> {
+        if !text_planned {
+            return Ok(());
+        }
+        let _guard = writer(dir, "text.lock")?;
+        let Some(current) = read_receipt(dir, id)? else {
+            return Ok(());
+        };
+        let text_due = !current.text_pinned
+            && !current.awaiting_text
+            && current
+                .text_deadline(current.policy.text)
+                .is_some_and(|end| now >= end);
         // A tombstone also covers explicit deletion, even when the original text policy was Forever.
         if !text_due && !exists(&dir.join(TEXT_TOMBSTONE), false)? {
             return Ok(());
         }
-        let _guard = writer(&dir, "text.lock")?;
-        mark(&dir, TEXT_TOMBSTONE)?;
-        unlink_retired_text(&dir, &r)
+        mark(dir, TEXT_TOMBSTONE)?;
+        unlink_retired_text(dir, &current)
     })();
     // A text cleanup error must not keep an independent audio copy alive.
-    if audio_due {
-        let _guard = writer(&dir, "audio.lock")?;
-        expire_audio(&dir,r.policy.audio_format)?;
+    if audio_planned {
+        let _guard = writer(dir, "audio.lock")?;
+        if let Some(current) = read_receipt(dir, id)? {
+            let audio_due = (!current.audio_pinned
+                && current.audio_deadline().is_some_and(|end| now >= end))
+                || pending_audio_cleanup(dir, current.policy.audio_format)?;
+            if audio_due {
+                expire_audio(dir, current.policy.audio_format)?;
+            }
+        }
     }
     text
 }
@@ -1290,5 +1320,76 @@ mod tests {
         worker.join().unwrap();
         let after_unpin = status(root, id, 121).unwrap().unwrap();
         assert!(after_unpin.text_pinned && !after_unpin.audio_pinned);
+    }
+
+    #[test]
+    fn expiry_revalidates_pins_from_a_fresh_receipt_under_each_lock() {
+        for (pin_text, pin_audio) in [(true, true), (false, true), (true, false)] {
+            let app = tempfile::tempdir().unwrap();
+            let root = app.path();
+            let id = "take-expiry-pin-race";
+            fs::create_dir_all(root.join("transcription-jobs").join(id)).unwrap();
+            let dir = managed_dir(root, id).unwrap();
+            let policy = RetentionPolicy {
+                text: Some(RetentionWindow::OneHour),
+                audio: Some(RetentionWindow::OneHour),
+                audio_format: AudioFormat::Wav,
+                import_max_seconds: None,
+                import_max_mb: None,
+            };
+            let result = JobResult {
+                raw: "old words".into(),
+                corrected: "Old words.".into(),
+                recovery_warning: None,
+            };
+            publish_result(root, id, policy, 100, &result).unwrap();
+            archive_live_track(root, id, 0, 100, |out| out.write_all(b"audio")).unwrap();
+            let now = 3700;
+            let stale = read_receipt(&dir, id).unwrap().unwrap();
+            let text_plan = !stale.text_pinned
+                && !stale.awaiting_text
+                && stale
+                    .text_deadline(stale.policy.text)
+                    .is_some_and(|end| now >= end);
+            let audio_plan = (!stale.audio_pinned
+                && stale.audio_deadline().is_some_and(|end| now >= end))
+                || pending_audio_cleanup(&dir, stale.policy.audio_format).unwrap();
+            assert!(text_plan && audio_plan, "both assets are due from the pre-lock snapshot");
+            // A complete-receipt writer pins before expiry acquires its asset lock.
+            if pin_text {
+                set_text_pinned(root, id, true, 3699).unwrap();
+            }
+            if pin_audio {
+                set_audio_pinned(root, id, true, 3699).unwrap();
+            }
+            expire_planned(&dir, id, now, text_plan, audio_plan).unwrap();
+            let status = status(root, id, now).unwrap().unwrap();
+            assert_eq!(status.text_pinned, pin_text, "pin_text={pin_text} pin_audio={pin_audio}");
+            assert_eq!(status.has_text, pin_text, "pin_text={pin_text} pin_audio={pin_audio}");
+            assert_eq!(status.audio_pinned, pin_audio, "pin_text={pin_text} pin_audio={pin_audio}");
+            assert_eq!(
+                status.audio_tracks,
+                if pin_audio { vec![0] } else { Vec::new() },
+                "pin_text={pin_text} pin_audio={pin_audio}"
+            );
+            assert_eq!(
+                read_text(root, id, now).unwrap().is_some(),
+                pin_text,
+                "pin_text={pin_text} pin_audio={pin_audio}"
+            );
+            assert_eq!(
+                open_audio(root, id, 0, now).unwrap().is_some(),
+                pin_audio,
+                "pin_text={pin_text} pin_audio={pin_audio}"
+            );
+            if pin_text {
+                assert!(!dir.join(TEXT_TOMBSTONE).exists(), "pinned text must not receive an expiry tombstone");
+            } else {
+                assert!(dir.join(TEXT_TOMBSTONE).is_file());
+            }
+            if pin_audio {
+                assert!(!dir.join("audio-expired").exists(), "pinned audio must not receive an expiry marker");
+            }
+        }
     }
 }

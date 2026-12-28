@@ -893,13 +893,17 @@ impl Session {
         }
     }
     #[track_caller]
-    fn until(&self, mut check: impl FnMut(Update) -> bool) {
+    fn until(&self, check: impl FnMut(Update) -> bool) {
+        self.until_timeout(Duration::from_secs(5), check);
+    }
+
+    #[track_caller]
+    fn until_timeout(&self, timeout: Duration, mut check: impl FnMut(Update) -> bool) {
+        let deadline = Instant::now() + timeout;
         loop {
-            if check(
-                self.events
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("workspace event"),
-            ) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "workspace event deadline expired");
+            if check(self.events.recv_timeout(remaining).expect("workspace event")) {
                 return;
             }
         }
@@ -5584,4 +5588,128 @@ fn legacy_unversioned_history_does_not_offer_unsupported_pins_or_retranscription
         } if id == job.id && versions.is_empty()));
     assert_eq!(store.result(&job.id).unwrap(), None);
     assert!(!root.join("transcription-jobs").join(&job.id).join("result.json").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn automatic_expiry_reports_leftover_audio_cleanup_and_recovers() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use utterlane_desktop::retention;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_cfg, jobs) = history_root_with_audio(root, &["dictation-v2-711"]);
+    let (job, _text) = jobs[0].clone();
+    retention::delete_transcript(root, &job).unwrap();
+    let now = crate::history::now();
+    retention::set_audio_pinned(root, &job, true, now).unwrap();
+    // Unpin at a synthetic timestamp so the recorded one-hour countdown reaches its deadline about four seconds from now.
+    let deadline = now + 4;
+    retention::set_audio_pinned(root, &job, false, deadline - 3600).unwrap();
+    let managed = root.join("transcription-jobs").join(&job).join("retention-v1");
+    let track = managed.join("track-0.wav");
+    assert!(track.is_file());
+    // Hold the track like a closing playback handle so expiry writes audio-expired but cannot unlink the file.
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(&track)
+        .unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.until_timeout(Duration::from_secs(15), |event| {
+        matches!(event, Update::HistoryChanged { id } if id == job)
+    });
+    assert!(track.is_file(), "delayed unlink must leave the expired track on disk");
+    assert!(managed.join("audio-expired").is_file());
+    let status = retention::status(root, &job, crate::history::now()).unwrap().unwrap();
+    assert!(status.audio_cleanup_pending && status.audio_tracks.is_empty() && !status.has_text);
+    session.tx.send(Request::SearchLibrary {
+        request_id: 761, query: String::new(), offset: 0, limit: 10, filter: HistoryFilter::All,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryPage { request_id: 761, rows, unavailable: 0, .. }
+            if rows.len() == 1 && rows[0].0 == job));
+    session.tx.send(Request::OpenWorkspaceResult {
+        id: job.clone(), queued: false, request_id: 761,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::Detail { request_id: Some(761), id, text, info, .. }
+            if id == job && text.is_empty() && info == "Audio cleanup pending"));
+    session.until(|event| matches!(event,
+        Update::HistoryAudio { id, tracks, audio_cleanup_pending: true, .. }
+            if id == job && tracks.is_empty()));
+    drop(handle);
+    session.tx.send(Request::DeleteHistory {
+        id: job.clone(),
+        transcript_id: job.clone(),
+        scope: service::HistoryDeleteScope::Audio,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryDeleted {
+            id, scope: service::HistoryDeleteScope::Audio, has_audio: false, result: Ok(_), ..
+        } if id == job));
+    assert!(!track.exists());
+    let status = retention::status(root, &job, crate::history::now()).unwrap().unwrap();
+    assert!(!status.audio_cleanup_pending && status.audio_tracks.is_empty() && !status.has_text);
+    session.tx.send(Request::SearchLibrary {
+        request_id: 762, query: String::new(), offset: 0, limit: 10, filter: HistoryFilter::All,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryPage { request_id: 762, rows, unavailable: 0, .. } if rows.is_empty()));
+}
+
+#[test]
+fn startup_cleanup_clears_pending_audio_cleanup_and_removes_empty_entry() {
+    use utterlane_desktop::retention;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_cfg, jobs) = history_root_with_audio(root, &["dictation-v2-712"]);
+    let (job, _text) = jobs[0].clone();
+    retention::delete_transcript(root, &job).unwrap();
+    let now = crate::history::now();
+    retention::set_audio_pinned(root, &job, true, now).unwrap();
+    let managed = root.join("transcription-jobs").join(&job).join("retention-v1");
+    let track = managed.join("track-0.wav");
+    // Simulate an interrupted cleanup that left its authorization marker beside the track on a pinned receipt.
+    fs::write(managed.join("audio-expired"), b"").unwrap();
+    let pending = retention::status(root, &job, crate::history::now()).unwrap().unwrap();
+    assert!(pending.audio_cleanup_pending && pending.audio_tracks.is_empty());
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(managed.join("audio.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::OpenWorkspaceResult {
+        id: job.clone(), queued: false, request_id: 771,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::Detail { request_id: Some(771), id, info, .. }
+            if id == job && info == "Audio cleanup pending"));
+    session.until(|event| matches!(event,
+        Update::HistoryAudio {
+            id, tracks, audio_cleanup_pending: true, can_pin_transcript: false, ..
+        } if id == job && tracks.is_empty()));
+    session.tx.send(Request::SearchLibrary {
+        request_id: 772, query: String::new(), offset: 0, limit: 10, filter: HistoryFilter::All,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryPage { request_id: 772, rows, unavailable: 0, .. }
+            if rows.len() == 1 && rows[0].0 == job));
+    drop(lock);
+    session.until_timeout(Duration::from_secs(10), |event| {
+        matches!(event, Update::HistoryChanged { id } if id == job)
+    });
+    assert!(!track.exists(), "startup cleanup must remove the remaining track");
+    let cleared = retention::status(root, &job, crate::history::now()).unwrap().unwrap();
+    assert!(!cleared.audio_cleanup_pending && cleared.audio_tracks.is_empty());
+    session.tx.send(Request::SearchLibrary {
+        request_id: 773, query: String::new(), offset: 0, limit: 10, filter: HistoryFilter::All,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryPage { request_id: 773, rows, unavailable: 0, .. } if rows.is_empty()));
 }

@@ -1813,6 +1813,7 @@ enum WorkerCompletion {
     ImportRelabel { previous: String, fresh: Job },
     Release(ReleaseKey, io::Result<Progress>, Option<String>, bool),
     Sealed(ReleaseKey, io::Result<()>),
+    Expired(String, io::Result<()>),
     #[cfg(any(test, feature = "workspace-ui"))]
     TranscriptDeleted(String, io::Result<()>),
     #[cfg(any(test, feature = "workspace-ui"))]
@@ -2747,13 +2748,13 @@ impl Service {
             return;
         }
         let root = self.root().to_owned();
-        let ui = self.ui.clone();
+        let completed = self.completed_tx.clone();
         self.helpers.push(thread::spawn(move || {
             for id in ids {
-                if let Err(e) = retention::expire(&root, &id, now) {
-                    let _ = ui.send(Update::Notice(format!(
-                        "Could not expire managed History assets for {id}: {e}"
-                    )));
+                let result = retention::expire(&root, &id, now);
+                // Refresh and republish from the controller only after the physical cleanup result is known, including errors that leave `audio-expired` behind.
+                if completed.send(WorkerCompletion::Expired(id, result)).is_err() {
+                    break;
                 }
             }
         }));
@@ -2766,23 +2767,12 @@ impl Service {
             self.refresh_import_expiry(&id, now);
         }
         let mut due = vec![];
-        let mut expired_text = vec![];
         while self.expiries.first().is_some_and(|(end, _)| *end <= now) {
             let (_, id) = self.expiries.pop_first().unwrap();
-            let had_text = self.managed.get(&id).is_some_and(|assets| assets.has_text);
-            self.refresh_assets(&id, now);
-            if had_text && self.managed.get(&id).is_none_or(|assets| !assets.has_text) {
-                expired_text.push(id.clone());
-            }
-            self.send(Update::HistoryChanged { id: id.clone() });
             due.push(id);
         }
-        if !expired_text.is_empty() {
-            self.delivery.text_expired(&expired_text, &self.ui, self.copy);
-        }
+        // Keep the pre-expiry asset state until the background worker reports its cleanup result. The completion handler refreshes managed state, republishes History and notifies the UI.
         if !due.is_empty() {
-            self.history_entries = None;
-            self.publish_catalog();
             self.expire_payloads(due, now);
         }
     }
@@ -2897,6 +2887,47 @@ impl Service {
                 WorkerCompletion::Sealed(key, result) => {
                     if let Err(error) = result {
                         self.notice(format!("Recovery journal release not sealed for {}: {error}. Recording data remains available.", key.take_id()));
+                    }
+                }
+                WorkerCompletion::Expired(id, result) => {
+                    if let Err(error) = &result {
+                        self.notice(format!(
+                            "Could not expire managed History assets for {id}: {error}"
+                        ));
+                    }
+                    let before = self.managed.get(&id).map(|status| {
+                        (
+                            status.completed,
+                            status.has_text,
+                            status.text_pinned,
+                            status.audio_tracks.clone(),
+                            status.audio_cleanup_pending,
+                            status.audio_pinned,
+                            status.next_expiry,
+                        )
+                    });
+                    let had_text = before.as_ref().is_some_and(|(_, has_text, ..)| *has_text);
+                    self.refresh_assets(&id, history::now());
+                    let after = self.managed.get(&id).map(|status| {
+                        (
+                            status.completed,
+                            status.has_text,
+                            status.text_pinned,
+                            status.audio_tracks.clone(),
+                            status.audio_cleanup_pending,
+                            status.audio_pinned,
+                            status.next_expiry,
+                        )
+                    });
+                    if had_text && !after.as_ref().is_some_and(|(_, has_text, ..)| *has_text) {
+                        self.delivery.text_expired(&[id.clone()], &self.ui, self.copy);
+                    }
+                    // Healthy startup passes are no-ops; only publish a retention change or an error that the user must see.
+                    if result.is_err() || before != after {
+                        self.history_entries = None;
+                        self.publish_catalog();
+                        self.publish_recovery();
+                        self.send(Update::HistoryChanged { id });
                     }
                 }
                 #[cfg(any(test, feature = "workspace-ui"))]
