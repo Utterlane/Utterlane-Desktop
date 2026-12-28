@@ -246,6 +246,7 @@ fn harness() -> Harness {
             "utterlane{}",
             std::env::consts::EXE_SUFFIX
         ))),
+        fixture_fail_next_start: None,
     };
     Harness {
         _dir: dir,

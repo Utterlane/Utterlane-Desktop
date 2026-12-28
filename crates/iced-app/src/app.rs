@@ -10,7 +10,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use utterlane_controller::service::{self, CaptureOrigin, HistoryFilter, ImportQueue, ImportStage, NoteResult, RecordingSetup, Request, Row, Update};
+use utterlane_controller::service::{self, CaptureOrigin, HistoryDeleteScope, HistoryFilter, HistoryPinTarget, ImportQueue, ImportStage, NoteResult, RecordingSetup, Request, Row, TranscriptVersion, Update};
 use utterlane_desktop::{app_data::AppData, notes::Destination};
 use workspace::{Action, Page};
 use crate::update_center::{
@@ -37,6 +37,45 @@ struct ImportOptionsDialog {
     id: window::Id,
     paths: Vec<PathBuf>,
     speakers: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteDialogStage {
+    Choices,
+    Confirm(HistoryDeleteScope),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeleteDialog {
+    pub id: String,
+    pub transcript_id: String,
+    pub transcript_count: usize,
+    pub choices: Vec<HistoryDeleteScope>,
+    pub stage: DeleteDialogStage,
+}
+
+pub(crate) fn delete_scope_label(scope: HistoryDeleteScope, transcript_count: usize) -> String {
+    match scope {
+        HistoryDeleteScope::Audio => "Delete audio recording".into(),
+        HistoryDeleteScope::Transcript => "Delete this transcript".into(),
+        HistoryDeleteScope::AllTranscripts => {
+            format!("Delete all linked transcripts ({transcript_count})")
+        }
+        HistoryDeleteScope::AudioAndTranscript => "Delete audio and this transcript".into(),
+        HistoryDeleteScope::AudioAndAllTranscripts => {
+            format!("Delete audio and all linked transcripts ({transcript_count})")
+        }
+    }
+}
+
+pub(crate) fn delete_scope_choice_id(scope: HistoryDeleteScope) -> &'static str {
+    match scope {
+        HistoryDeleteScope::Audio => "delete-choice-audio",
+        HistoryDeleteScope::Transcript => "delete-choice-transcript",
+        HistoryDeleteScope::AllTranscripts => "delete-choice-all-transcripts",
+        HistoryDeleteScope::AudioAndTranscript => "delete-choice-audio-transcript",
+        HistoryDeleteScope::AudioAndAllTranscripts => "delete-choice-audio-all-transcripts",
+    }
 }
 
 fn import_options_request(dialog: &ImportOptionsDialog, speaker_model: Option<&PathBuf>) -> Option<Request> {
@@ -892,9 +931,26 @@ pub enum Message {
     CopyDetail,
     SaveDetail,
     TranscriptSaved(Option<Result<(), String>>),
+    OpenTranscriptVersion { id: String, transcript_id: String },
+    SetHistoryPin {
+        id: String,
+        transcript_id: String,
+        target: HistoryPinTarget,
+        pinned: bool,
+    },
+    RetranscribeRecording {
+        id: String,
+        transcript_id: String,
+        use_current_model: bool,
+    },
     ConfirmDeleteTranscript(String),
+    ChooseDeleteScope(HistoryDeleteScope),
     CancelDeleteTranscript,
-    DeleteTranscript(String),
+    DeleteHistory {
+        id: String,
+        transcript_id: String,
+        scope: HistoryDeleteScope,
+    },
     DetailAudio(detail_audio::Action),
     HudStart,
     HudStop,
@@ -1204,16 +1260,26 @@ mod search_tests {
     }
 }
 
+#[derive(Clone)]
 pub struct Detail {
     pub id: String,
+    pub transcript_id: String,
     pub title: String,
     pub info: String,
     pub text: String,
-    queued: bool,
+    pub(crate) queued: bool,
     pub can_retry_archive: bool,
     pub original: Option<service::OriginalFile>,
     pub session_only: bool,
     pub delivery_fallback: bool,
+    pub versions: Vec<TranscriptVersion>,
+    pub text_pinned: bool,
+    pub audio_pinned: bool,
+    pub audio_cleanup_pending: bool,
+    pub can_pin_transcript: bool,
+    pub can_retranscribe: bool,
+    pub original_model: String,
+    pub current_model: Option<String>,
 }
 
 fn transcript_save_name(original: Option<&Path>) -> String {
@@ -1347,8 +1413,9 @@ pub struct App {
     pub speaker_labels: Vec<local_asr::SpeakerSegment>,
     pub audio_tracks: Vec<(u16, utterlane_desktop::retention::AudioFormat)>,
     pub(crate) detail_audio: detail_audio::DetailAudio,
-    pub(crate) delete_confirmation: Option<String>,
-    pub(crate) deleting_transcript: Option<String>,
+    pub(crate) delete_confirmation: Option<DeleteDialog>,
+    pub(crate) deleting_history: Option<String>,
+    pub(crate) retranscribing: Option<String>,
     pub labeling: Option<String>,
     system_dark: bool,
     quit_dialog: Option<window::Id>,
@@ -2165,7 +2232,8 @@ impl App {
                 audio_tracks: vec![],
                 detail_audio: Default::default(),
                 delete_confirmation: None,
-                deleting_transcript: None,
+                deleting_history: None,
+                retranscribing: None,
                 labeling: None,
                 system_dark: false,
                 quit_dialog: None,
@@ -2496,8 +2564,8 @@ impl App {
             self.dark(),
         );
         let body = iced::widget::container(body).id(workspace::FOCUS_SCOPE);
-        let body = if let Some(take) = self.delete_confirmation.as_deref() {
-            iced::widget::stack![workspace::covered(body.into()), surfaces::delete_confirmation(take)].into()
+        let body = if let Some(dialog) = &self.delete_confirmation {
+            iced::widget::stack![workspace::covered(body.into()), surfaces::delete_confirmation(dialog)].into()
         } else {
             iced::widget::stack![body].into()
         };
@@ -3358,6 +3426,7 @@ impl App {
                 request_id,
                 original,
                 id,
+                transcript_id,
                 title,
                 info,
                 text,
@@ -3372,6 +3441,7 @@ impl App {
                 self.detail = Some(Detail {
                     original,
                     id: id.clone(),
+                    transcript_id: transcript_id.clone(),
                     title,
                     info,
                     text,
@@ -3379,10 +3449,18 @@ impl App {
                     session_only: false,
                     delivery_fallback: false,
                     can_retry_archive: false,
+                    versions: Vec::new(),
+                    text_pinned: false,
+                    audio_pinned: false,
+                    audio_cleanup_pending: false,
+                    can_pin_transcript: false,
+                    can_retranscribe: false,
+                    original_model: String::new(),
+                    current_model: None,
                 });
-                // The History worker sends saved Meeting labels after the independently usable plain text.
+                // The History worker sends saved labels after the independently usable plain text.
                 if !id.starts_with("take-meeting-") {
-                    return self.read_labels(id);
+                    return self.read_labels(transcript_id);
                 }
             }
             Update::QueuedDetail {
@@ -3413,7 +3491,8 @@ impl App {
                 let saved_labels_id = id.clone();
                 self.detail = Some(Detail {
                     original,
-                    id,
+                    id: id.clone(),
+                    transcript_id: id,
                     title,
                     info,
                     text,
@@ -3421,6 +3500,14 @@ impl App {
                     session_only,
                     delivery_fallback: false,
                     can_retry_archive: false,
+                    versions: Vec::new(),
+                    text_pinned: false,
+                    audio_pinned: false,
+                    audio_cleanup_pending: false,
+                    can_pin_transcript: false,
+                    can_retranscribe: false,
+                    original_model: String::new(),
+                    current_model: None,
                 });
                 if !session_only {
                     return self.read_labels(saved_labels_id);
@@ -3432,7 +3519,7 @@ impl App {
                 }
             }
             Update::SpeakerLabels { id, segments } => {
-                if self.detail.as_ref().is_some_and(|d| d.id == id && !d.text.is_empty()) {
+                if self.detail.as_ref().is_some_and(|d| d.transcript_id == id && !d.text.is_empty()) {
                     self.speaker_labels = segments
                         .into_iter()
                         .map(
@@ -3456,21 +3543,148 @@ impl App {
                 }
             }
             Update::ArchiveCapability(_) => (),
-            Update::HistoryAudio { id, tracks, compressed_tracks, session_retry, playback_tracks } => {
-                if let Some(detail) = self.detail.as_mut().filter(|d| d.id == id) {
+            Update::HistoryAudio {
+                id,
+                transcript_id,
+                versions,
+                text_pinned,
+                audio_pinned,
+                audio_cleanup_pending,
+                can_pin_transcript,
+                can_retranscribe,
+                original_model,
+                current_model,
+                tracks,
+                compressed_tracks,
+                session_retry,
+                playback_tracks,
+            } => {
+                if let Some(detail) = self
+                    .detail
+                    .as_mut()
+                    .filter(|d| d.id == id && d.transcript_id == transcript_id)
+                {
                     use utterlane_desktop::retention::AudioFormat;
+                    detail.versions = versions;
+                    detail.text_pinned = text_pinned;
+                    detail.audio_pinned = audio_pinned;
+                    detail.audio_cleanup_pending = audio_cleanup_pending;
+                    detail.can_pin_transcript = can_pin_transcript;
+                    detail.can_retranscribe = can_retranscribe;
+                    detail.original_model = original_model;
+                    detail.current_model = current_model;
                     self.audio_tracks = tracks.into_iter().map(|track| (track,if compressed_tracks.contains(&track) { AudioFormat::M4aAacLc } else { AudioFormat::Wav })).collect();
                     detail.can_retry_archive = session_retry;
                     self.detail_audio.metadata = playback_tracks;
                     self.detail_audio.inventory_loaded = true;
                 }
             }
-            Update::PlaybackReady { id, request, result } => self.detail_audio_ready(&id, request, result),
-            Update::TranscriptDeleted { id, result } => {
-                if self.deleting_transcript.as_ref() == Some(&id) { self.deleting_transcript = None; }
+            Update::Pinned {
+                id,
+                transcript_id,
+                versions,
+                text_pinned,
+                audio_pinned,
+                result,
+            } => {
+                if let Some(detail) = self
+                    .detail
+                    .as_mut()
+                    .filter(|d| d.id == id && d.transcript_id == transcript_id)
+                {
+                    detail.versions = versions;
+                    detail.text_pinned = text_pinned;
+                    detail.audio_pinned = audio_pinned;
+                }
+                self.workspace.notice = match result {
+                    Ok(message) => message,
+                    Err(error) => error,
+                };
+            }
+            Update::HistoryDeleted {
+                id,
+                scope: _,
+                versions,
+                has_audio,
+                result,
+            } => {
+                if self.deleting_history.as_deref() == Some(id.as_str()) {
+                    self.deleting_history = None;
+                }
+                if self.delete_confirmation.as_ref().is_some_and(|dialog| dialog.id == id) {
+                    self.delete_confirmation = None;
+                }
+                let selected = self
+                    .detail
+                    .as_ref()
+                    .filter(|detail| detail.id == id)
+                    .map(|detail| detail.transcript_id.clone());
+                if let Some(selected) = selected {
+                    let remain = versions
+                        .iter()
+                        .find(|version| version.id == selected)
+                        .map(|version| version.id.clone())
+                        .or_else(|| versions.first().map(|version| version.id.clone()));
+                    if let Some(next) = remain {
+                        self.open_version(id.clone(), next);
+                    } else if has_audio {
+                        self.open_result(id.clone(), false);
+                    } else {
+                        self.detail = None;
+                        self.speaker_labels.clear();
+                        self.audio_tracks.clear();
+                        self.detail_audio = Default::default();
+                    }
+                }
+                self.workspace.notice = match result {
+                    Ok(message) => message,
+                    Err(error) => error,
+                };
+            }
+            Update::RetranscriptionStarted { id, result, .. } => match result {
+                Ok(()) => {
+                    self.retranscribing = Some(id);
+                    self.workspace.notice =
+                        "Re-transcription started. Existing transcript versions remain available."
+                            .into();
+                }
+                Err(error) => {
+                    if self.retranscribing.as_deref() == Some(id.as_str()) {
+                        self.retranscribing = None;
+                    }
+                    self.workspace.notice = format!("Could not start re-transcription: {error}");
+                }
+            },
+            Update::RetranscriptionFinished {
+                id,
+                version_id,
+                result,
+            } => {
+                if self.retranscribing.as_deref() == Some(id.as_str()) {
+                    self.retranscribing = None;
+                }
                 match result {
                     Ok(()) => {
-                        if let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == id) {
+                        self.workspace.notice = "New transcript version ready.".into();
+                        if self.detail.as_ref().is_some_and(|detail| {
+                            detail.id == id && !detail.queued && !detail.delivery_fallback
+                        }) {
+                            self.open_version(id, version_id);
+                        }
+                    }
+                    Err(error) => {
+                        self.workspace.notice = format!(
+                            "Re-transcription failed: {error} Existing transcript versions were kept."
+                        );
+                    }
+                }
+            }
+            Update::PlaybackReady { id, request, result } => self.detail_audio_ready(&id, request, result),
+            Update::TranscriptDeleted { id, result } => {
+                if self.deleting_history.as_ref() == Some(&id) { self.deleting_history = None; }
+                match result {
+                    Ok(()) => {
+                        if let Some(detail) = self.detail.as_mut().filter(|detail| detail.transcript_id == id || detail.id == id) {
                             detail.text.clear();
                             detail.info = "Transcript deleted".into();
                             detail.session_only = false;
@@ -3490,7 +3704,9 @@ impl App {
                 if self.opening_detail.as_ref().is_some_and(|(_, job)| job == &id) {
                     self.opening_detail = None;
                 }
-                if self.detail.as_ref().is_some_and(|d| d.id == id) {
+                if self.detail.as_ref().is_some_and(|d| {
+                    d.id == id || d.transcript_id == id || d.versions.iter().any(|version| version.id == id)
+                }) {
                     self.detail = None;
                     self.speaker_labels.clear();
                     self.audio_tracks.clear();
@@ -4147,6 +4363,41 @@ impl App {
         self.sequence += 1;
         self.opening_detail = Some((self.sequence, id.clone()));
         self.send(Request::OpenWorkspaceResult { id, queued, request_id: self.sequence });
+    }
+
+    fn open_version(&mut self, id: String, transcript_id: String) {
+        self.detail_audio = Default::default();
+        self.delete_confirmation = None;
+        self.sequence += 1;
+        self.opening_detail = Some((self.sequence, id.clone()));
+        self.send(Request::OpenVersion { id, transcript_id, request_id: self.sequence });
+    }
+
+    fn history_delete_choices(&self, detail: &Detail) -> (usize, Vec<HistoryDeleteScope>) {
+        let has_text = !detail.text.trim().is_empty() || !detail.versions.is_empty();
+        let transcript_count = if detail.versions.is_empty() {
+            usize::from(has_text)
+        } else {
+            detail.versions.len()
+        };
+        let has_audio = !self.audio_tracks.is_empty() || detail.audio_cleanup_pending;
+        let mut choices = Vec::new();
+        if has_audio {
+            choices.push(HistoryDeleteScope::Audio);
+        }
+        if has_text {
+            choices.push(HistoryDeleteScope::Transcript);
+            if transcript_count > 1 {
+                choices.push(HistoryDeleteScope::AllTranscripts);
+            }
+        }
+        if has_audio && has_text {
+            choices.push(HistoryDeleteScope::AudioAndTranscript);
+            if transcript_count > 1 {
+                choices.push(HistoryDeleteScope::AudioAndAllTranscripts);
+            }
+        }
+        (transcript_count, choices)
     }
 
     fn accept_detail(&mut self, request_id: Option<u64>, id: &str) -> bool {
@@ -4983,7 +5234,8 @@ impl App {
                 }.into();
                 self.detail = Some(Detail {
                     original: None,
-                    id,
+                    id: id.clone(),
+                    transcript_id: id,
                     title: "Recent transcript".into(),
                     session_only: false,
                     delivery_fallback: true,
@@ -4991,6 +5243,14 @@ impl App {
                     text,
                     queued: false,
                     can_retry_archive: false,
+                    versions: Vec::new(),
+                    text_pinned: false,
+                    audio_pinned: false,
+                    audio_cleanup_pending: false,
+                    can_pin_transcript: false,
+                    can_retranscribe: false,
+                    original_model: String::new(),
+                    current_model: None,
                 });
                 self.speaker_labels.clear();
                 self.audio_tracks.clear();
@@ -5719,32 +5979,130 @@ impl App {
                 self.delete_confirmation = None;
             }
             Message::DetailAudio(action) => self.detail_audio_action(action),
-            Message::ConfirmDeleteTranscript(id) => {
-                if self.detail.as_ref().is_some_and(|detail| detail.id == id && !detail.text.is_empty())
-                    && self.deleting_transcript.is_none()
+            Message::OpenTranscriptVersion { id, transcript_id } => {
+                if self.detail.as_ref().is_some_and(|detail| detail.id == id) && !self.quitting {
+                    self.open_version(id, transcript_id);
+                }
+            }
+            Message::SetHistoryPin { id, transcript_id, target, pinned } => {
+                if self.detail.as_ref().is_some_and(|detail| {
+                    detail.id == id && detail.transcript_id == transcript_id
+                }) {
+                    self.send(Request::SetPinned {
+                        id,
+                        transcript_id,
+                        target,
+                        pinned,
+                    });
+                }
+            }
+            Message::RetranscribeRecording {
+                id,
+                transcript_id,
+                use_current_model,
+            } => {
+                if self.detail.as_ref().is_some_and(|detail| {
+                    detail.id == id && detail.transcript_id == transcript_id
+                }) && self.retranscribing.is_none()
+                    && !self.quitting
                 {
-                    self.delete_confirmation = Some(id);
+                    if self.try_send(Request::Retranscribe {
+                        id: id.clone(),
+                        transcript_id,
+                        use_current_model,
+                    }) {
+                        self.retranscribing = Some(id);
+                        self.workspace.notice = "Starting re-transcription.".into();
+                    } else {
+                        self.workspace.notice =
+                            "Workspace service unavailable. Close and reopen Utterlane.".into();
+                    }
+                }
+            }
+            Message::ConfirmDeleteTranscript(id) => {
+                let detail = self
+                    .detail
+                    .as_ref()
+                    .filter(|detail| detail.id == id && !detail.delivery_fallback && !detail.queued)
+                    .cloned();
+                if let Some(detail) = detail
+                    && self.deleting_history.is_none()
+                    && self.retranscribing.is_none()
+                {
+                    let (transcript_count, choices) = self.history_delete_choices(&detail);
+                    if choices.is_empty() {
+                        self.workspace.notice = "Nothing is available to delete from History.".into();
+                        return Task::none();
+                    }
+                    let stage = if choices.len() == 1 {
+                        DeleteDialogStage::Confirm(choices[0])
+                    } else {
+                        DeleteDialogStage::Choices
+                    };
+                    let first = match stage {
+                        DeleteDialogStage::Choices => delete_scope_choice_id(choices[0],
+                        ).to_owned(),
+                        DeleteDialogStage::Confirm(_) => surfaces::DELETE_KEEP.to_owned(),
+                    };
+                    self.delete_confirmation = Some(DeleteDialog {
+                        id: detail.id,
+                        transcript_id: detail.transcript_id,
+                        transcript_count,
+                        choices,
+                        stage,
+                    });
+                    return workspace::focus_in(surfaces::DELETE_SCOPE, first);
+                }
+            }
+            Message::ChooseDeleteScope(scope) => {
+                if let Some(dialog) = &mut self.delete_confirmation
+                    && dialog.stage == DeleteDialogStage::Choices
+                    && dialog.choices.contains(&scope)
+                {
+                    dialog.stage = DeleteDialogStage::Confirm(scope);
                     return workspace::focus_in(surfaces::DELETE_SCOPE, surfaces::DELETE_KEEP);
                 }
             }
             Message::CancelDeleteTranscript => {
-                if let Some(id) = self.delete_confirmation.take()
-                    && self.detail.as_ref().is_some_and(|detail| detail.id == id && !detail.text.is_empty())
+                if self.delete_confirmation.take().is_some()
+                    && self.detail.is_some()
                 {
                     return workspace::focus_in(workspace::FOCUS_SCOPE, surfaces::DELETE_INVOKER);
                 }
             }
-            Message::DeleteTranscript(id) => {
-                if self.delete_confirmation.as_ref() == Some(&id)
-                    && self.detail.as_ref().is_some_and(|detail| detail.id == id)
-                {
+            Message::DeleteHistory {
+                id,
+                transcript_id,
+                scope,
+            } => {
+                let confirmed = self.delete_confirmation.as_ref().is_some_and(|dialog| {
+                    dialog.id == id
+                        && dialog.transcript_id == transcript_id
+                        && dialog.choices.contains(&scope)
+                        && dialog.stage == DeleteDialogStage::Confirm(scope)
+                });
+                let current = self.detail.as_ref().is_some_and(|detail| {
+                    detail.id == id && detail.transcript_id == transcript_id
+                });
+                if confirmed && current && self.deleting_history.is_none() {
                     self.delete_confirmation = None;
-                    if self.runtime.as_ref().is_some_and(|runtime| {
-                        runtime.tx.send(Request::DeleteTranscript(id.clone())).is_ok()
+                    if matches!(
+                        scope,
+                        HistoryDeleteScope::Audio
+                            | HistoryDeleteScope::AudioAndTranscript
+                            | HistoryDeleteScope::AudioAndAllTranscripts
+                    ) {
+                        self.detail_audio = Default::default();
+                    }
+                    if self.try_send(Request::DeleteHistory {
+                        id: id.clone(),
+                        transcript_id,
+                        scope,
                     }) {
-                        self.deleting_transcript = Some(id);
+                        self.deleting_history = Some(id);
                     } else {
-                        self.workspace.notice = "The workspace service is unavailable. Reopen Utterlane to delete this transcript.".into();
+                        self.workspace.notice =
+                            "Workspace service unavailable. Close and reopen Utterlane.".into();
                     }
                 }
             }
@@ -5912,9 +6270,9 @@ impl App {
                         return Task::done(Message::CopyText(d.text.clone()));
                     }
                     self.send(if d.queued {
-                        Request::CopyQueued(d.id.clone())
+                        Request::CopyQueued(d.transcript_id.clone())
                     } else {
-                        Request::Copy(d.id.clone())
+                        Request::Copy(d.transcript_id.clone())
                     });
                 }
             }
@@ -5935,7 +6293,7 @@ impl App {
                             });
                     }
                     return self.pick(Pick::Text {
-                        id: d.id.clone(),
+                        id: d.transcript_id.clone(),
                         queued: d.queued,
                         file_name,
                     });
@@ -5958,7 +6316,7 @@ impl App {
                 }
             }
             Message::LabelSpeakers(id) => {
-                if !self.quitting && self.detail.as_ref().is_some_and(|d| d.id == id && !d.session_only)
+                if !self.quitting && self.detail.as_ref().is_some_and(|d| d.transcript_id == id && !d.session_only)
                     && self.labeling.is_none()
                     && self.speaker_model.is_some()
                 {
@@ -5970,7 +6328,7 @@ impl App {
                 }
             }
             Message::LabelsReady(id, result) => {
-                if self.detail.as_ref().is_some_and(|d| d.id == id && !d.text.is_empty()) {
+                if self.detail.as_ref().is_some_and(|d| d.transcript_id == id && !d.text.is_empty()) {
                     match result {
                         Ok(segments) if !segments.is_empty() => {
                             self.speaker_labels = segments

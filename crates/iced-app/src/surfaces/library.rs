@@ -1,5 +1,6 @@
 //! History, the transcript picker, and the import queue share stable job IDs. Preview strings are never used as the source for delivery or export.
 use super::{Action, App, Message, Search, action_button, named_action_button};
+use crate::app::{DeleteDialog, DeleteDialogStage, delete_scope_choice_id, delete_scope_label};
 use crate::app::{detail_audio::{Action as AudioAction, Source}, playback::PlaybackStatus};
 use crate::progress::ProgressBarStyle;
 use crate::workspace::{BUTTON_PADDING, Look as WorkspaceLook, animated_switch, keyboard_choice};
@@ -18,7 +19,7 @@ use iced::{
 };
 use std::{borrow::Cow, collections::HashSet, time::{Duration, Instant}};
 use std::sync::LazyLock;
-use utterlane_controller::service::{ActiveImport, HistoryFilter, ImportQueue, ImportStage};
+use utterlane_controller::service::{ActiveImport, HistoryDeleteScope, HistoryFilter, HistoryPinTarget, ImportQueue, ImportStage};
 
 pub(crate) const HISTORY_RESULTS: &str = "history-results";
 pub(crate) const IMPORT_JOBS: &str = "import-jobs";
@@ -951,59 +952,207 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     let has_text = !d.text.trim().is_empty();
     let has_tracks = !app.audio_tracks.is_empty();
     let has_original = d.original.as_ref().is_some_and(|original| original.available);
-    let has_audio = has_tracks || has_original;
+    let cleanup_pending = d.audio_cleanup_pending;
     let inventory_loaded = app.detail_audio.inventory_loaded;
-    let contents = match (has_text, has_audio) {
+    let contents = match (has_text, has_tracks || has_original) {
         (true, true) => Some("Transcript and audio"),
+        (true, false) if cleanup_pending => Some("Transcript only · audio cleanup pending"),
         (true, false) if inventory_loaded => Some("Transcript only"),
         (false, true) => Some("Audio only"),
+        (false, false) if cleanup_pending => Some("Audio cleanup pending"),
         _ => None,
     };
-    let header = column![
+    let can_delete = !d.delivery_fallback
+        && !d.queued
+        && inventory_loaded
+        && app.deleting_history.is_none()
+        && app.retranscribing.is_none();
+    let mut header = column![
         eyebrow("COMPLETED RESULT"),
         row![
             strong(d.title.as_str(), 24.)
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
+            named_action_button(
+                DELETE_INVOKER,
+                crate::workspace::standard_button_widget("Delete…", WorkspaceLook::Command, false),
+                can_delete.then(|| Message::ConfirmDeleteTranscript(d.id.clone())),
+            ),
             command("Close", WorkspaceLook::Command, Some(Message::CloseDetail))
         ]
         .align_y(Center)
-        .spacing(8),
+        .spacing(8)
+        .wrap(),
         muted(d.info.as_str())
     ]
-    .extend(contents.map(chip))
     .spacing(6);
-    let mut transcript = column![strong("Transcript", 18.)].spacing(10);
+    if let Some(contents) = contents {
+        header = header.push(chip(contents));
+    }
+    if d.text_pinned {
+        header = header.push(chip("Transcript pinned"));
+    }
+    if d.audio_pinned {
+        header = header.push(chip("Audio pinned"));
+    }
+    if cleanup_pending {
+        header = header.push(chip("Audio cleanup pending"));
+    }
+    let mut transcript_heading = row![strong("Transcript", 18.)].spacing(8).align_y(Center);
+    if d.text_pinned {
+        transcript_heading = transcript_heading.push(chip("Pinned"));
+    }
+    let mut transcript = column![transcript_heading].spacing(10);
+    if !d.versions.is_empty() {
+        let mut versions = row![muted("Versions")].spacing(6).align_y(Center);
+        for version in &d.versions {
+            let mut label = version.label.clone();
+            if version.text_pinned {
+                label.push_str(" · pinned");
+            }
+            if version.id == d.transcript_id {
+                versions = versions.push(chip(format!("{label} · shown")));
+            } else {
+                versions = versions.push(named_action_button(
+                    format!("open-version-{}", version.id),
+                    crate::workspace::standard_button_widget(label, WorkspaceLook::Command, false),
+                    (!d.queued && !d.delivery_fallback && app.deleting_history.is_none()).then(|| {
+                        Message::OpenTranscriptVersion {
+                            id: d.id.clone(),
+                            transcript_id: version.id.clone(),
+                        }
+                    }),
+                ));
+            }
+        }
+        transcript = transcript.push(versions.wrap());
+    }
     if has_text {
         transcript = transcript
             .push(crate::workspace::result_transcript(&d.text).map(Message::Workspace));
     } else {
         transcript = transcript.push(muted("No transcript text is available to copy, export or label."));
     }
-    transcript = transcript.push(
-        row![
-            command(
-                "Copy transcript",
-                WorkspaceLook::Primary,
-                has_text.then_some(Message::CopyDetail)
-            ),
-            command(
-                "Save as…",
+    let can_pin_transcript = has_text
+        && d.can_pin_transcript
+        && !d.queued
+        && !d.delivery_fallback
+        && !d.session_only
+        && app.deleting_history.is_none();
+    let mut transcript_actions = row![
+        command(
+            "Copy transcript",
+            WorkspaceLook::Primary,
+            has_text.then_some(Message::CopyDetail)
+        ),
+        command(
+            "Save as…",
+            WorkspaceLook::Command,
+            has_text.then_some(Message::SaveDetail)
+        ),
+    ]
+    .spacing(8);
+    if d.can_pin_transcript || d.text_pinned {
+        transcript_actions = transcript_actions.push(named_action_button(
+            "pin-history-transcript",
+            crate::workspace::standard_button_widget(
+                if d.text_pinned { "Unpin transcript" } else { "Pin transcript" },
                 WorkspaceLook::Command,
-                has_text.then_some(Message::SaveDetail)
+                false,
             ),
-            named_action_button(
-                DELETE_INVOKER,
-                crate::workspace::standard_button_widget("Delete transcript…", WorkspaceLook::Command, false),
-                (has_text && !d.delivery_fallback && app.deleting_transcript.is_none() && app.labeling.as_ref() != Some(&d.id))
-                    .then(|| Message::ConfirmDeleteTranscript(d.id.clone())),
+            can_pin_transcript.then(|| Message::SetHistoryPin {
+                id: d.id.clone(),
+                transcript_id: d.transcript_id.clone(),
+                target: HistoryPinTarget::Transcript,
+                pinned: !d.text_pinned,
+            }),
+        ));
+    }
+    if has_tracks && d.can_pin_transcript {
+        let both_pinned = d.text_pinned && d.audio_pinned;
+        transcript_actions = transcript_actions.push(named_action_button(
+            "pin-history-both",
+            crate::workspace::standard_button_widget(
+                if both_pinned { "Unpin both" } else { "Pin both" },
+                WorkspaceLook::Command,
+                false,
             ),
+            (can_pin_transcript && inventory_loaded).then(|| Message::SetHistoryPin {
+                id: d.id.clone(),
+                transcript_id: d.transcript_id.clone(),
+                target: HistoryPinTarget::Both,
+                pinned: !both_pinned,
+            }),
+        ));
+    }
+    transcript = transcript.push(transcript_actions.wrap());
+    if app.deleting_history.as_ref() == Some(&d.id) {
+        transcript = transcript.push(muted("Deleting from History…"));
+    }
+
+    if !d.queued && !d.delivery_fallback && !d.session_only && d.can_retranscribe {
+        let source_available = has_tracks || has_original;
+        let can_start = source_available
+            && inventory_loaded
+            && app.deleting_history.is_none()
+            && app.retranscribing.is_none();
+        let mut retranscribe = column![
+            divider(),
+            strong("Re-transcribe", 15.),
+            muted("Creates a new linked transcript version. Every existing version stays available. To use another model, choose it in Settings → Models, then select the current model."),
         ]
-        .spacing(8)
-        .wrap(),
-    );
-    if app.deleting_transcript.as_ref() == Some(&d.id) {
-        transcript = transcript.push(muted("Deleting transcript…"));
+        .spacing(8);
+        if app.retranscribing.as_deref() == Some(&d.id) {
+            retranscribe = retranscribe.push(muted(
+                "Re-transcription in progress. Existing transcript versions stay available.",
+            ));
+        } else if !source_available {
+            retranscribe = retranscribe.push(muted(
+                "The retained audio or original file is unavailable for re-transcription.",
+            ));
+        } else if !inventory_loaded {
+            retranscribe = retranscribe.push(muted("Checking retained audio for re-transcription."));
+        } else if app.retranscribing.is_some() {
+            retranscribe = retranscribe.push(muted(
+                "Another recording is being re-transcribed. Existing versions stay available.",
+            ));
+        } else {
+            let mut choices = row![].spacing(8);
+            choices = choices.push(named_action_button(
+                "retranscribe-original",
+                crate::workspace::standard_button_widget(
+                    format!("With original model: {}", d.original_model),
+                    WorkspaceLook::Command,
+                    false,
+                ),
+                can_start.then(|| Message::RetranscribeRecording {
+                    id: d.id.clone(),
+                    transcript_id: d.transcript_id.clone(),
+                    use_current_model: false,
+                }),
+            ));
+            if let Some(current) = d
+                .current_model
+                .as_deref()
+                .filter(|current| *current != d.original_model)
+            {
+                choices = choices.push(named_action_button(
+                    "retranscribe-current",
+                    crate::workspace::standard_button_widget(
+                        format!("With current model: {current}"),
+                        WorkspaceLook::Command,
+                        false,
+                    ),
+                    can_start.then(|| Message::RetranscribeRecording {
+                        id: d.id.clone(),
+                        transcript_id: d.transcript_id.clone(),
+                        use_current_model: true,
+                    }),
+                ));
+            }
+            retranscribe = retranscribe.push(choices.wrap());
+        }
+        transcript = transcript.push(retranscribe);
     }
 
     if !has_text && d.can_retry_archive {
@@ -1024,7 +1173,39 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         return document("transcript-detail", column![header, card(transcript)]);
     }
 
-    let mut audio = column![strong(if d.original.is_some() { "Original audio file" } else { "Audio" }, 18.)].spacing(8);
+    let mut audio_heading = row![
+        strong(if d.original.is_some() { "Original audio file" } else { "Audio" }, 18.)
+    ]
+    .spacing(8)
+    .align_y(Center);
+    if d.audio_pinned {
+        audio_heading = audio_heading.push(chip("Pinned"));
+    }
+    let mut audio = column![audio_heading].spacing(8);
+    if has_tracks {
+        let can_pin_audio = !d.queued
+            && !d.delivery_fallback
+            && !d.session_only
+            && app.deleting_history.is_none();
+        audio = audio.push(
+            row![named_action_button(
+                "pin-history-audio",
+                crate::workspace::standard_button_widget(
+                    if d.audio_pinned { "Unpin audio" } else { "Pin audio" },
+                    WorkspaceLook::Command,
+                    false,
+                ),
+                can_pin_audio.then(|| Message::SetHistoryPin {
+                    id: d.id.clone(),
+                    transcript_id: d.transcript_id.clone(),
+                    target: HistoryPinTarget::Audio,
+                    pinned: !d.audio_pinned,
+                }),
+            )]
+            .spacing(8)
+            .wrap(),
+        );
+    }
     if let Some(original) = &d.original {
         audio = audio.push(crate::workspace::original_path(&original.display_path).map(Message::Workspace));
         if original.reference.path().to_str().is_none() {
@@ -1073,15 +1254,31 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 audio = audio.push(muted("Complete timing was not saved for every track. Playback checks the sources when opened."));
             }
         }
-    } else if d.original.is_none() {
+    } else if d.original.is_none() && !cleanup_pending {
         audio = audio.push(muted(if inventory_loaded { "No audio tracks are available for this result." } else { "Checking for retained audio…" }));
+    }
+    if cleanup_pending {
+        audio = audio
+            .push(divider())
+            .push(muted("Audio removal is still pending. Delete the recording to finish removing the remaining files."));
+        if can_delete {
+            audio = audio.push(command(
+                "Delete remaining audio…",
+                WorkspaceLook::Danger,
+                Some(Message::ConfirmDeleteTranscript(d.id.clone())),
+            ));
+        }
     }
     if !app.detail_audio.notice.is_empty() {
         audio = audio.push(muted(app.detail_audio.notice.as_str()));
     }
-    let busy = app.labeling.as_ref() == Some(&d.id);
+    let busy = app.labeling.as_ref() == Some(&d.transcript_id);
     let temporary = d.session_only;
-    let can_label = has_text && !temporary && app.has_speaker_model() && app.labeling.is_none();
+    let can_label = has_text
+        && !temporary
+        && app.has_speaker_model()
+        && app.labeling.is_none()
+        && app.deleting_history.is_none();
     let mut speakers = column![
         strong("Speaker estimates", 18.),
         muted(if temporary && app.speaker_labels.is_empty() {
@@ -1107,7 +1304,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                     "Label speakers"
                 },
                 WorkspaceLook::Command,
-                can_label.then(|| Message::LabelSpeakers(d.id.clone()))
+                can_label.then(|| Message::LabelSpeakers(d.transcript_id.clone()))
             ),
             named_action_button(
                 "detail-speaker-settings",
@@ -1139,22 +1336,91 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     )
 }
 
-pub fn delete_confirmation(id: &str) -> Element<'_, Message> {
-    let panel = card(column![
-        row![
-            strong("Delete this transcript?", 19.).width(Fill),
-            command("Close", WorkspaceLook::Command, Some(Message::CancelDeleteTranscript)),
-        ].spacing(8).align_y(Center),
-        muted("This removes the saved transcript and its speaker labels. Audio, recovery journals, imported files and copies saved elsewhere are kept."),
-        row![
-            named_action_button(
-                DELETE_KEEP,
-                crate::workspace::standard_button_widget("Keep transcript", WorkspaceLook::Primary, false),
-                Some(Message::CancelDeleteTranscript),
-            ),
-            command("Delete transcript", WorkspaceLook::Danger, Some(Message::DeleteTranscript(id.to_owned()))),
-        ].spacing(8).wrap(),
-    ].spacing(12));
+pub fn delete_confirmation(dialog: &DeleteDialog) -> Element<'_, Message> {
+    let panel = match dialog.stage {
+        DeleteDialogStage::Choices => {
+            let mut choices = column![].spacing(8);
+            for &scope in &dialog.choices {
+                let label = format!("{}…", delete_scope_label(scope, dialog.transcript_count));
+                choices = choices.push(named_action_button(
+                    delete_scope_choice_id(scope),
+                    crate::workspace::standard_button_widget(label, WorkspaceLook::Command, false),
+                    Some(Message::ChooseDeleteScope(scope)),
+                ));
+            }
+            card(column![
+                row![
+                    strong("Delete from History", 19.).width(Fill),
+                    command("Close", WorkspaceLook::Command, Some(Message::CancelDeleteTranscript)),
+                ].spacing(8).align_y(Center),
+                muted("Choose what to remove. This action cannot be undone. Other versions, retained assets, original import files and copies saved elsewhere are kept."),
+                choices,
+                command("Cancel", WorkspaceLook::Command, Some(Message::CancelDeleteTranscript)),
+            ].spacing(12))
+        }
+        DeleteDialogStage::Confirm(scope) => {
+            let count = dialog.transcript_count;
+            let (title, explanation, confirm, keep): (String, String, String, String) = match scope {
+                HistoryDeleteScope::Audio => (
+                    "Delete this audio recording?".into(),
+                    "This permanently removes the retained audio tracks. The transcript versions, speaker labels, original import files and copies saved elsewhere are kept.".into(),
+                    "Delete audio".into(),
+                    "Keep audio".into(),
+                ),
+                HistoryDeleteScope::Transcript => (
+                    "Delete this transcript?".into(),
+                    if count > 1 {
+                        "This permanently removes the selected transcript and its speaker labels. Other transcript versions, retained audio, original import files and copies saved elsewhere are kept.".into()
+                    } else {
+                        "This permanently removes the saved transcript and its speaker labels. Retained audio, original import files and copies saved elsewhere are kept.".into()
+                    },
+                    "Delete transcript".into(),
+                    "Keep transcript".into(),
+                ),
+                HistoryDeleteScope::AllTranscripts => (
+                    format!("Delete all {count} linked transcripts?"),
+                    "This permanently removes every transcript version for this recording, including originals and versions made with other models, plus their speaker labels. Retained audio, original import files and copies saved elsewhere are kept.".into(),
+                    "Delete all transcripts".into(),
+                    "Keep transcripts".into(),
+                ),
+                HistoryDeleteScope::AudioAndTranscript => (
+                    "Delete the audio recording and this transcript?".into(),
+                    "This permanently removes the retained audio and the selected transcript with its speaker labels. Other transcript versions, original import files and copies saved elsewhere are kept.".into(),
+                    "Delete audio and transcript".into(),
+                    "Keep audio and transcript".into(),
+                ),
+                HistoryDeleteScope::AudioAndAllTranscripts => (
+                    format!("Delete the audio and all {count} linked transcripts?"),
+                    "This permanently removes all retained audio and every transcript version for this recording, including versions made with other models, plus their speaker labels. Original import files and copies saved elsewhere are kept.".into(),
+                    "Delete audio and all transcripts".into(),
+                    "Keep audio and transcripts".into(),
+                ),
+            };
+            card(column![
+                row![
+                    strong(title, 19.).width(Fill),
+                    command("Close", WorkspaceLook::Command, Some(Message::CancelDeleteTranscript)),
+                ].spacing(8).align_y(Center),
+                muted(explanation),
+                row![
+                    named_action_button(
+                        DELETE_KEEP,
+                        crate::workspace::standard_button_widget(keep, WorkspaceLook::Primary, false),
+                        Some(Message::CancelDeleteTranscript),
+                    ),
+                    command(
+                        confirm,
+                        WorkspaceLook::Danger,
+                        Some(Message::DeleteHistory {
+                            id: dialog.id.clone(),
+                            transcript_id: dialog.transcript_id.clone(),
+                            scope,
+                        }),
+                    ),
+                ].spacing(8).wrap(),
+            ].spacing(12))
+        }
+    };
     container(container(panel).max_width(580).width(Fill))
         .padding(15)
         .center(Fill)
