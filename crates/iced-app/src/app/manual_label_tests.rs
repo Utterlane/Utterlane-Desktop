@@ -152,12 +152,14 @@ fn result_detail_keeps_the_playback_sources_after_deleting_text() {
     });
     let _ = app.service_event(Update::HistoryAudio {
         id: id.into(), transcript_id: id.into(), versions: vec![], text_pinned: false, audio_pinned: false,
+        audio_cleanup_pending: false, can_pin_transcript: false, can_retranscribe: false,
         original_model: String::new(), current_model: None,
         tracks: vec![], compressed_tracks: vec![], session_retry: false, playback_tracks: vec![],
     });
     assert!(surfaces::surface_words(surfaces::detail(&app)).iter().any(|s| s.contains("Transcript only")));
     let _ = app.service_event(Update::HistoryAudio {
         id: id.into(), transcript_id: id.into(), versions: vec![], text_pinned: false, audio_pinned: false,
+        audio_cleanup_pending: false, can_pin_transcript: false, can_retranscribe: false,
         original_model: String::new(), current_model: None,
         tracks: vec![0, 1], compressed_tracks: vec![], session_retry: false,
         playback_tracks: vec![
@@ -275,6 +277,9 @@ fn history_detail_fixture(app: &mut App, root: &str, child: &str) {
         ],
         text_pinned: false,
         audio_pinned: false,
+        audio_cleanup_pending: false,
+        can_pin_transcript: true,
+        can_retranscribe: true,
         original_model: "model-a".into(),
         current_model: Some("model-b".into()),
         tracks: vec![0],
@@ -450,6 +455,9 @@ fn deleting_the_final_audio_and_transcript_closes_the_empty_history_detail() {
         versions: vec![],
         text_pinned: false,
         audio_pinned: true,
+        audio_cleanup_pending: false,
+        can_pin_transcript: false,
+        can_retranscribe: false,
         original_model: "model-a".into(),
         current_model: Some("model-a".into()),
         tracks: vec![0],
@@ -479,4 +487,131 @@ fn deleting_the_final_audio_and_transcript_closes_the_empty_history_detail() {
     });
     assert!(app.detail.is_none());
     assert!(app.deleting_history.is_none());
+}
+
+#[test]
+fn history_detail_hides_unsupported_legacy_actions_and_keeps_pending_cleanup_delete() {
+    let (mut app, requests) = history_test_app();
+    let root = "take-dictation-legacy";
+    app.open_result(root.into(), false);
+    let _ = requests.try_recv().expect("open legacy request");
+    let _ = app.service_event(Update::Detail {
+        request_id: Some(app.sequence),
+        original: None,
+        id: root.into(),
+        transcript_id: root.into(),
+        title: "Legacy".into(),
+        info: "Completed local transcription".into(),
+        text: "Legacy words.".into(),
+    });
+    let _ = app.service_event(Update::HistoryAudio {
+        id: root.into(),
+        transcript_id: root.into(),
+        versions: vec![TranscriptVersion {
+            id: root.into(), label: "Original · model-a".into(), text_pinned: false, selected: true,
+        }],
+        text_pinned: false,
+        audio_pinned: false,
+        audio_cleanup_pending: false,
+        can_pin_transcript: false,
+        can_retranscribe: false,
+        original_model: "model-a".into(),
+        current_model: Some("model-b".into()),
+        tracks: vec![],
+        compressed_tracks: vec![],
+        session_retry: false,
+        playback_tracks: vec![],
+    });
+    let words = surfaces::surface_words(surfaces::detail(&app));
+    for hidden in [
+        "Pin transcript",
+        "Pin both",
+        "Pin audio",
+        "Re-transcribe",
+        "With original model",
+        "With current model",
+    ] {
+        assert!(
+            !words.iter().any(|word| word.contains(hidden)),
+            "legacy detail advertised unsupported {hidden}: {words:?}"
+        );
+    }
+    for expected in ["Copy transcript", "Save as…", "Delete…"] {
+        assert!(words.iter().any(|word| word.contains(expected)), "missing {expected}: {words:?}");
+    }
+
+    let audio_only = "take-meeting-audio-only";
+    app.open_result(audio_only.into(), false);
+    let _ = requests.try_recv().expect("open independent audio-only request");
+    let _ = app.service_event(Update::Detail {
+        request_id: Some(app.sequence),
+        original: None,
+        id: audio_only.into(),
+        transcript_id: audio_only.into(),
+        title: "Live recording".into(),
+        info: "Audio only · no retained text".into(),
+        text: String::new(),
+    });
+    let _ = app.service_event(Update::HistoryAudio {
+        id: audio_only.into(),
+        transcript_id: audio_only.into(),
+        versions: vec![],
+        text_pinned: false,
+        audio_pinned: false,
+        audio_cleanup_pending: false,
+        can_pin_transcript: false,
+        can_retranscribe: false,
+        original_model: "speech model".into(),
+        current_model: None,
+        tracks: vec![0],
+        compressed_tracks: vec![],
+        session_retry: false,
+        playback_tracks: vec![],
+    });
+    let words = surfaces::surface_words(surfaces::detail(&app));
+    assert!(words.iter().any(|word| word == "Pin audio"), "{words:?}");
+    for hidden in ["Re-transcribe", "Pin transcript", "Pin both", "With original model"] {
+        assert!(
+            !words.iter().any(|word| word.contains(hidden)),
+            "independent audio-only detail advertised unsupported {hidden}: {words:?}"
+        );
+    }
+
+    let cleanup = "take-meeting-cleanup";
+    app.open_result(cleanup.into(), false);
+    let _ = requests.try_recv().expect("open cleanup request");
+    let _ = app.service_event(Update::Detail {
+        request_id: Some(app.sequence),
+        original: None,
+        id: cleanup.into(),
+        transcript_id: cleanup.into(),
+        title: "Live recording".into(),
+        info: "Audio cleanup pending".into(),
+        text: String::new(),
+    });
+    let _ = app.service_event(Update::HistoryAudio {
+        id: cleanup.into(),
+        transcript_id: cleanup.into(),
+        versions: vec![],
+        text_pinned: false,
+        audio_pinned: false,
+        audio_cleanup_pending: true,
+        can_pin_transcript: false,
+        can_retranscribe: false,
+        original_model: "speech model".into(),
+        current_model: None,
+        tracks: vec![],
+        compressed_tracks: vec![],
+        session_retry: false,
+        playback_tracks: vec![],
+    });
+    let words = surfaces::surface_words(surfaces::detail(&app));
+    for expected in ["Audio cleanup pending", "Delete remaining audio…", "Delete…"] {
+        assert!(words.iter().any(|word| word.contains(expected)), "missing {expected}: {words:?}");
+    }
+    assert!(!words.iter().any(|word| word.contains("No audio tracks")), "{words:?}");
+    let _ = app.update(Message::ConfirmDeleteTranscript(cleanup.into()));
+    let dialog = app.delete_confirmation.as_ref().expect("pending cleanup deletion dialog");
+    assert_eq!(dialog.stage, DeleteDialogStage::Confirm(HistoryDeleteScope::Audio));
+    assert_eq!(dialog.choices, vec![HistoryDeleteScope::Audio]);
 }

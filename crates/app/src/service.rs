@@ -152,6 +152,8 @@ pub enum Request {
     FixtureQueueDestination(String),
     #[cfg(test)]
     FixtureStoppedArchives(String, Vec<retention::compressed::PendingTrack>),
+    #[cfg(test)]
+    FixtureFailNextStart(String),
     ChooseOverlap {
         earlier: String,
         later: String,
@@ -427,6 +429,12 @@ pub enum Update {
         text_pinned: bool,
         #[cfg(any(test, feature = "workspace-ui"))]
         audio_pinned: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        audio_cleanup_pending: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        can_pin_transcript: bool,
+        #[cfg(any(test, feature = "workspace-ui"))]
+        can_retranscribe: bool,
         #[cfg(any(test, feature = "workspace-ui"))]
         original_model: String,
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -1065,6 +1073,8 @@ pub(crate) fn run_with_platform(
         engine_migrations: utterlane_desktop::migration::ENGINE_MIGRATIONS,
         #[cfg(test)]
         bundled_package_executable: None,
+        #[cfg(test)]
+        fixture_fail_next_start: None,
     };
     service.startup();
     service.startup_complete = true;
@@ -1542,6 +1552,8 @@ struct Service {
     engine_migrations: &'static [utterlane_desktop::migration::Migration],
     #[cfg(test)]
     bundled_package_executable: Option<PathBuf>,
+    #[cfg(test)]
+    fixture_fail_next_start: Option<String>,
 }
 
 struct ImportSelection {
@@ -2145,10 +2157,8 @@ impl Service {
                 if let Err(error) =
                     self.queue_job_with_meeting(job.clone(), &job.selection, true, None)
                 {
-                    self.notice(format!(
-                        "Could not resume re-transcription for {}: {error}",
-                        job.audio_parent.as_deref().unwrap_or(&job.id)
-                    ));
+                    let root_id = job.audio_parent.clone().unwrap_or_else(|| job.id.clone());
+                    self.fail_retranscription(&job.id, &root_id, error.to_string());
                 }
             }
         }
@@ -2905,7 +2915,7 @@ impl Service {
                 #[cfg(any(test, feature = "workspace-ui"))]
                 WorkerCompletion::HistoryDeleted { id, scope, result } => {
                     let now = history::now();
-                    let affected: Vec<String> = self
+                    let mut affected: Vec<String> = self
                         .catalog
                         .iter()
                         .filter_map(|(job_id, job)| {
@@ -2913,6 +2923,10 @@ impl Service {
                                 .then(|| job_id.clone())
                         })
                         .collect();
+                    if !affected.iter().any(|job_id| job_id == &id) {
+                        // Independent audio-only recordings have no catalog job but still live in managed receipts that must refresh after deletion.
+                        affected.push(id.clone());
+                    }
                     for job_id in &affected {
                         let transcript_gone = retention::transcript_deleted(self.root(), job_id).unwrap_or_default()
                             || self.jobs.as_ref().and_then(|store| store.result(job_id).ok().flatten()).is_none();
@@ -2933,10 +2947,9 @@ impl Service {
                     self.publish_catalog();
                     self.publish_recovery();
                     let versions = self.transcript_versions(&id, &id);
-                    let has_audio = self
-                        .managed
-                        .get(&id)
-                        .is_some_and(|status| !status.audio_tracks.is_empty());
+                    let has_audio = self.managed.get(&id).is_some_and(|status| {
+                        !status.audio_tracks.is_empty() || status.audio_cleanup_pending
+                    });
                     let result = match result {
                         Ok(()) => Ok(match scope {
                             HistoryDeleteScope::Audio => "Audio recording deleted.".to_owned(),
@@ -3158,6 +3171,30 @@ impl Service {
         Ok(())
     }
 
+    /// Finish a re-transcription child that could not start: persist cancellation so startup cannot retry it forever, update the in-memory catalog, and send the terminal version event instead of routing through generic import failure UI.
+    fn fail_retranscription(&mut self, id: &str, root_id: &str, error: String) {
+        self.failures.remove(id);
+        self.job_speakers.remove(id);
+        if let Ok(store) = self.store() {
+            let _ = store.set_import_cancelled(id, true);
+        }
+        if let Some(job) = self.catalog.get_mut(id) {
+            job.import_cancelled = true;
+        }
+        self.publish_catalog();
+        self.publish_recovery();
+        #[cfg(any(test, feature = "workspace-ui"))]
+        self.send(Update::RetranscriptionFinished {
+            id: root_id.to_owned(),
+            version_id: id.to_owned(),
+            result: Err(error),
+        });
+        #[cfg(not(any(test, feature = "workspace-ui")))]
+        self.notice(format!(
+            "Re-transcription failed: {error}. Existing transcripts remain available."
+        ));
+    }
+
     fn text_retained(&self, id: &str) -> bool {
         if let Some(status) = self.managed.get(id) {
             return status.has_text;
@@ -3272,7 +3309,9 @@ impl Service {
                     let root_managed = self.managed.get(id);
                     let root_is_legacy = root_managed.is_none();
                     let root_text = root_managed.is_none_or(|status| status.has_text);
-                    let has_audio = root_managed.is_some_and(|status| !status.audio_tracks.is_empty());
+                    let has_audio = root_managed.is_some_and(|status| {
+                        !status.audio_tracks.is_empty() || status.audio_cleanup_pending
+                    });
                     let mut versions = Vec::new();
                     if root_text {
                         versions.push((*start, id.clone()));
@@ -3304,7 +3343,11 @@ impl Service {
                 entries.extend(
                     self.managed
                         .iter()
-                        .filter(|(id, s)| !self.live_jobs.contains(*id) && !s.completed && !s.audio_tracks.is_empty())
+                        .filter(|(id, s)| {
+                            !self.live_jobs.contains(*id)
+                                && !s.completed
+                                && (!s.audio_tracks.is_empty() || s.audio_cleanup_pending)
+                        })
                         .map(|(id, _)| Entry {
                             id: id.clone(),
                             title: format!("Live recording · {id}"),
@@ -3342,7 +3385,11 @@ impl Service {
             });
             return Ok(());
         }
-        let title = if !queued && self.managed.get(&id).is_some_and(|s| !s.completed && !s.audio_tracks.is_empty()) {
+        let managed_audio_only = !queued
+            && self.managed.get(&id).is_some_and(|s| {
+                !s.completed && (!s.audio_tracks.is_empty() || s.audio_cleanup_pending)
+            });
+        let title = if managed_audio_only {
             format!("Live recording · {id}")
         } else {
             source_title(self.completed_job(&id)?)
@@ -3514,22 +3561,39 @@ impl Service {
         target: HistoryPinTarget,
         pinned: bool,
     ) -> Result<String, String> {
-        let root = self
+        let catalog_root = self
             .catalog
             .get(id)
-            .filter(|job| job.audio_parent.is_none())
-            .ok_or_else(|| "Could not update the History pin: This History recording is no longer available.".to_owned())?;
-        let _ = root;
+            .filter(|job| job.audio_parent.is_none());
         let now = history::now();
         let store = self.store().map_err(|error| error.to_string())?.clone();
         let target_text = matches!(target, HistoryPinTarget::Transcript | HistoryPinTarget::Both);
         let target_audio = matches!(target, HistoryPinTarget::Audio | HistoryPinTarget::Both);
+        let audio_status = if target_audio {
+            Some(
+                retention::status(self.root(), id, now)
+                    .map_err(|error| format!("Could not update the History pin: {error}"))?
+                    .ok_or_else(|| {
+                        "Could not update the History pin: This recording has no managed History audio."
+                            .to_owned()
+                    })?,
+            )
+        } else {
+            None
+        };
+        if catalog_root.is_none() && !(target_audio && audio_status.is_some()) {
+            return Err(
+                "Could not update the History pin: This History recording is no longer available."
+                    .to_owned(),
+            );
+        }
         let text_pin_before = self
             .managed
             .get(transcript_id)
             .is_some_and(|status| status.text_pinned);
         if target_text
-            && (!self.ordered_transcript_ids(id).iter().any(|(_, version)| version == transcript_id)
+            && (catalog_root.is_none()
+                || !self.ordered_transcript_ids(id).iter().any(|(_, version)| version == transcript_id)
                 || !self.text_retained(transcript_id))
         {
             return Err(
@@ -3537,12 +3601,13 @@ impl Service {
                     .into(),
             );
         }
-        if target_audio {
-            let status = retention::status(self.root(), id, now)
-                .map_err(|error| format!("Could not update the History pin: {error}"))?
-                .ok_or_else(|| "Could not update the History pin: This recording has no managed History audio.".to_owned())?;
+        if let Some(status) = &audio_status {
             if status.audio_tracks.is_empty() {
-                return Err("Could not update the History pin: This recording has no retained audio.".into());
+                return Err(if status.audio_cleanup_pending {
+                    "Could not update the History pin: Audio removal is pending. Finish deleting the remaining audio first."
+                } else {
+                    "Could not update the History pin: This recording has no retained audio."
+                }.into());
             }
         }
         let mut text_changed = false;
@@ -3612,12 +3677,14 @@ impl Service {
         transcript_id: String,
         scope: HistoryDeleteScope,
     ) -> io::Result<()> {
-        let root = self
+        let catalog_root = self
             .catalog
             .get(&id)
-            .filter(|job| job.audio_parent.is_none())
-            .ok_or_else(|| problem("This History recording is no longer available."))?;
-        let _ = root;
+            .filter(|job| job.audio_parent.is_none());
+        // Audio-only managed recordings can live without a catalog job. Transcript scopes still require the catalog root and its verified versions.
+        if catalog_root.is_none() && !matches!(scope, HistoryDeleteScope::Audio) {
+            return Err(problem("This History recording is no longer available."));
+        }
         if self
             .waiting
             .iter()
@@ -3661,7 +3728,7 @@ impl Service {
             }
             let status = retention::status(self.root(), &id, now)?
                 .ok_or_else(|| problem("This recording has no managed History audio."))?;
-            if status.audio_tracks.is_empty() {
+            if status.audio_tracks.is_empty() && !status.audio_cleanup_pending {
                 return Err(problem("This recording has no retained audio to delete."));
             }
         }
@@ -4881,27 +4948,7 @@ impl Service {
                         .get(&id)
                         .and_then(|job| job.audio_parent.clone());
                     if let Some(root_id) = history_parent {
-                        let _ = &root_id;
-                        self.failures.remove(&id);
-                        self.job_speakers.remove(&id);
-                        if let Ok(store) = self.store() {
-                            let _ = store.set_import_cancelled(&id, true);
-                        }
-                        if let Some(job) = self.catalog.get_mut(&id) {
-                            job.import_cancelled = true;
-                        }
-                        self.publish_catalog();
-                        self.publish_recovery();
-                        #[cfg(any(test, feature = "workspace-ui"))]
-                        self.send(Update::RetranscriptionFinished {
-                            id: root_id,
-                            version_id: id.clone(),
-                            result: Err(error),
-                        });
-                        #[cfg(not(any(test, feature = "workspace-ui")))]
-                        self.notice(format!(
-                            "Re-transcription failed: {error}. Existing transcripts remain available."
-                        ));
+                        self.fail_retranscription(&id, &root_id, error);
                     } else {
                         if id.starts_with("file-") {
                             self.refresh_import_expiry(&id, history::now());
@@ -4936,9 +4983,15 @@ impl Service {
         ) {
             let retry_policy = self.retry_policies.remove(&id);
             let import = self.pending_imports.start(&id);
+            #[cfg(test)]
+            let injected_start_failure = self.fixture_fail_next_start.take();
             let started = Vocabulary::new(&self.settings.vocabulary)
                 .map_err(io::Error::other)
                 .and_then(|v| {
+                    #[cfg(test)]
+                    if let Some(reason) = injected_start_failure {
+                        return Err(problem(reason));
+                    }
                     let mut store = self.store()?.clone();
                     if let Some(import) = &import {
                         store = store.with_import_attempt(import.clone());
@@ -4979,13 +5032,22 @@ impl Service {
                 }
                 Err(e) => {
                     self.live_jobs.remove(&id);
-                    #[cfg(any(test, feature = "workspace-ui"))]
-                    self.finish_hud(&id);
-                    if self.session_retries.remove(&id).is_none() {
-                        self.delivery.terminal(&id, false, &self.ui, self.copy);
+                    let error = e.to_string();
+                    let history_parent = self
+                        .catalog
+                        .get(&id)
+                        .and_then(|job| job.audio_parent.clone());
+                    if let Some(root_id) = history_parent {
+                        self.fail_retranscription(&id, &root_id, error);
+                    } else {
+                        #[cfg(any(test, feature = "workspace-ui"))]
+                        self.finish_hud(&id);
+                        if self.session_retries.remove(&id).is_none() {
+                            self.delivery.terminal(&id, false, &self.ui, self.copy);
+                        }
+                        self.failures.insert(id, error.clone());
+                        self.notice(error);
                     }
-                    self.failures.insert(id, e.to_string());
-                    self.notice(e);
                 }
             }
             self.publish_catalog();
@@ -6054,6 +6116,10 @@ impl Service {
                 self.schedule_compression(&id, archives);
             }
             #[cfg(test)]
+            Request::FixtureFailNextStart(reason) => {
+                self.fixture_fail_next_start = Some(reason);
+            }
+            #[cfg(test)]
             Request::FixtureRoute(released, drain, gate) => {
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: gate, ready: None, entered_finalization: None, route_statuses: None,
@@ -6652,10 +6718,9 @@ impl Service {
             Request::DeleteHistory { id, transcript_id, scope } => {
                 if let Err(error) = self.delete_history(id.clone(), transcript_id, scope) {
                     let versions = self.transcript_versions(&id, &id);
-                    let has_audio = self
-                        .managed
-                        .get(&id)
-                        .is_some_and(|status| !status.audio_tracks.is_empty());
+                    let has_audio = self.managed.get(&id).is_some_and(|status| {
+                        !status.audio_tracks.is_empty() || status.audio_cleanup_pending
+                    });
                     self.send(Update::HistoryDeleted {
                         id,
                         scope,

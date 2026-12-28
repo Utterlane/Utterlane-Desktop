@@ -5239,3 +5239,349 @@ fn import_retranscription_and_deletion_preserve_the_external_original() {
     assert_eq!(store_result(root, &job.id), None);
     assert_eq!(store_result(root, &version), None);
 }
+
+#[test]
+fn failed_import_retranscription_child_does_not_shadow_reimport() {
+    use utterlane_desktop::{
+        retention,
+        transcription::{JobResult, JobStatus},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let working = configure_synthetic_frame_counter(root);
+    let mut sink = PcmSink::new(root, "source-import-retry").unwrap();
+    sink.accept(InputFormat { channels: 1, sample_rate: 16_000 }, &[4321; 320]).unwrap();
+    sink.finish().unwrap();
+    let input = root.join("original-recording.wav");
+    recording::export_wav(root, "source-import-retry", &input).unwrap();
+    let settings = Settings::load(root).unwrap();
+    let policy = settings.retention_policy();
+    let store = JobStore::open(root).unwrap();
+    let broken = EngineSelection {
+        executable: root.join("missing-engine.exe"),
+        model: root.join("missing-model.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let parent = store.enqueue_file_with_retention(&input, &broken, policy).unwrap();
+    let plain = JobResult {
+        raw: "existing words".into(),
+        corrected: "Existing words.".into(),
+        recovery_warning: None,
+    };
+    retention::publish_result(root, &parent.id, policy, crate::history::now(), &plain).unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::Retranscribe {
+        id: parent.id.clone(),
+        transcript_id: parent.id.clone(),
+        use_current_model: false,
+    }).unwrap();
+    let mut child = None;
+    session.until(|event| match event {
+        Update::RetranscriptionStarted { id, version_id, result: Ok(()) }
+            if id == parent.id && !version_id.is_empty() =>
+        {
+            child = Some(version_id.clone());
+            true
+        }
+        _ => false,
+    });
+    let child = child.unwrap();
+    session.until(|event| matches!(event,
+        Update::RetranscriptionFinished { id, version_id, result: Err(error) }
+            if id == parent.id && version_id == child && !error.is_empty()));
+    let stored = store.get(&child).unwrap();
+    assert!(stored.import_cancelled);
+    assert_eq!(stored.status, JobStatus::Pending);
+    assert_eq!(stored.audio_parent.as_deref(), Some(parent.id.as_str()));
+
+    session.tx.send(Request::Import(vec![input.clone()])).unwrap();
+    let mut imported = None;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while imported.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "re-import after failed child did not complete");
+        let event = session.events.recv_timeout(remaining).unwrap();
+        if let Update::Catalog { completed, .. } = event {
+            imported = completed
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .find(|id| id != &parent.id && id != &child);
+        }
+    }
+    let imported = imported.unwrap();
+    assert!(
+        store.result(&imported).unwrap().unwrap().corrected.contains("320 frames"),
+        "the fresh import must run its own job"
+    );
+    assert!(store.get(&child).unwrap().import_cancelled);
+    assert_eq!(store.result(&parent.id).unwrap().unwrap(), plain);
+    let _ = working;
+}
+
+#[test]
+fn take_retranscription_child_start_failure_is_cancelled_and_terminal() {
+    use utterlane_desktop::transcription::JobStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_cfg, jobs) = history_root_with_audio(root, &["dictation-v2-708"]);
+    let (root_job, text) = jobs[0].clone();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::FixtureFailNextStart(
+        "simulated retranscription worker start failure".into(),
+    )).unwrap();
+    session.tx.send(Request::Retranscribe {
+        id: root_job.clone(),
+        transcript_id: root_job.clone(),
+        use_current_model: false,
+    }).unwrap();
+    let mut child = None;
+    session.until(|event| match event {
+        Update::RetranscriptionStarted { id, version_id, result: Ok(()) }
+            if id == root_job && !version_id.is_empty() =>
+        {
+            child = Some(version_id.clone());
+            true
+        }
+        _ => false,
+    });
+    let child = child.unwrap();
+    session.until(|event| matches!(event,
+        Update::RetranscriptionFinished { id, version_id, result: Err(error) }
+            if id == root_job && version_id == child
+                && error.contains("simulated retranscription worker start failure")));
+    let store = JobStore::open(root).unwrap();
+    let stored = store.get(&child).unwrap();
+    assert!(stored.import_cancelled, "start failure must persist cancellation");
+    assert_eq!(stored.status, JobStatus::Pending);
+    assert_eq!(stored.audio_parent.as_deref(), Some(root_job.as_str()));
+    assert_eq!(store.list().unwrap().len(), 2, "no generic replacement job is created");
+    assert_eq!(store_result(root, &root_job), Some(text));
+    drop(session);
+    // A cancelled child is terminal and must not be revived forever on the next launch.
+    let reopened = Session::open(root);
+    reopened.until(|event| matches!(event, Update::Ready));
+    assert!(store.get(&child).unwrap().import_cancelled);
+}
+
+#[cfg(windows)]
+#[test]
+fn pinned_partial_audio_deletion_is_resumable_from_history() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use utterlane_desktop::retention;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_cfg, jobs) = history_root_with_audio(root, &["dictation-v2-701"]);
+    let (job, text) = jobs[0].clone();
+    let now = crate::history::now();
+    retention::set_audio_pinned(root, &job, true, now).unwrap();
+    let managed = root.join("transcription-jobs").join(&job).join("retention-v1");
+    let track = managed.join("track-0.wav");
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+
+    // Hold the track like a closing playback handle so the first deletion writes audio-expired and leaves the pinned audio file behind.
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(&track)
+        .unwrap();
+    session.tx.send(Request::DeleteHistory {
+        id: job.clone(),
+        transcript_id: job.clone(),
+        scope: service::HistoryDeleteScope::Audio,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryDeleted {
+            id, scope: service::HistoryDeleteScope::Audio, has_audio: true, result: Err(_), ..
+        } if id == job));
+    assert!(track.is_file());
+    assert!(managed.join("audio-expired").is_file());
+    let status = retention::status(root, &job, crate::history::now()).unwrap().unwrap();
+    assert!(status.audio_cleanup_pending && status.audio_tracks.is_empty());
+    drop(handle);
+
+    session.tx.send(Request::OpenWorkspaceResult {
+        id: job.clone(), queued: false, request_id: 711,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::Detail { request_id: Some(711), id, text: opened, .. }
+            if id == job && opened == text));
+    session.until(|event| matches!(event,
+        Update::HistoryAudio {
+            id, tracks, audio_cleanup_pending: true, audio_pinned: false, can_pin_transcript: true, ..
+        } if id == job && tracks.is_empty()));
+    session.tx.send(Request::DeleteHistory {
+        id: job.clone(),
+        transcript_id: job.clone(),
+        scope: service::HistoryDeleteScope::Audio,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryDeleted {
+            id, scope: service::HistoryDeleteScope::Audio, has_audio: false, versions, result: Ok(message), ..
+        } if id == job && versions.len() == 1 && message.contains("Audio")));
+    assert!(!track.exists());
+    let status = retention::status(root, &job, crate::history::now()).unwrap().unwrap();
+    assert!(!status.audio_cleanup_pending && status.audio_tracks.is_empty());
+    assert!(status.has_text, "the pinned transcript survives the audio deletion");
+    assert_eq!(store_result(root, &job), Some(text));
+}
+
+#[test]
+fn audio_only_managed_history_resolves_audio_actions_without_catalog_job() {
+    use utterlane_desktop::{
+        recording::tracks::release,
+        retention::{self, AudioFormat, RetentionWindow},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let take = "meeting-v2-801";
+    let id = format!("take-{take}");
+    let policy = Settings {
+        keep_history: false,
+        keep_audio: true,
+        audio_retention: RetentionWindow::OneHour,
+        audio_format: AudioFormat::M4aAacLc,
+        ..Default::default()
+    }.retention_policy();
+    release::synthetic_stopped_pcm(root, take, policy, 16_000, &[12, 3, 4]);
+    retention::begin_compressed_audio(root, take, crate::history::now()).unwrap();
+    let report = crate::history::archive_audio(root, &id, take);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(report.stored, [0]);
+    assert!(!root.join("transcription-jobs").join(&id).join("job.json").exists());
+
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::SearchLibrary {
+        request_id: 81, query: String::new(), offset: 0, limit: 10, filter: HistoryFilter::All,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryPage { request_id: 81, rows, unavailable: 0, .. }
+            if rows.len() == 1 && rows[0].0 == id));
+    session.tx.send(Request::SearchHistory {
+        request_id: 82, query: String::new(), offset: 0, limit: 10, imports_only: false,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryPage { request_id: 82, rows, unavailable: 0, .. } if rows.is_empty()));
+    session.tx.send(Request::Open(id.clone())).unwrap();
+    session.until(|event| matches!(event,
+        Update::Detail { id: opened, text, info, .. }
+            if opened == id && text.is_empty() && info.contains("Audio only")));
+    session.until(|event| matches!(event,
+        Update::HistoryAudio {
+            id: opened, tracks, audio_cleanup_pending: false, can_pin_transcript: false,
+            can_retranscribe: false, audio_pinned: false, ..
+        } if opened == id && tracks == &[0]));
+    session.tx.send(Request::SetPinned {
+        id: id.clone(), transcript_id: id.clone(), target: service::HistoryPinTarget::Audio, pinned: true,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::Pinned { id: opened, transcript_id, text_pinned: false, audio_pinned: true, result: Ok(message), .. }
+            if opened == id && transcript_id == id && message.contains("Audio pinned")));
+    let status = retention::status(root, &id, crate::history::now()).unwrap().unwrap();
+    assert!(status.audio_pinned && status.audio_tracks == [0]);
+    session.tx.send(Request::SetPinned {
+        id: id.clone(), transcript_id: id.clone(), target: service::HistoryPinTarget::Audio, pinned: false,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::Pinned { id: opened, audio_pinned: false, result: Ok(message), .. }
+            if opened == id && message.contains("Unpinned")));
+    session.tx.send(Request::SetPinned {
+        id: id.clone(), transcript_id: id.clone(), target: service::HistoryPinTarget::Transcript, pinned: true,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::Pinned { id: opened, result: Err(error), .. }
+            if opened == id && !error.is_empty()));
+    let jobs_before = JobStore::open(root).unwrap().list().unwrap().len();
+    session.tx.send(Request::Retranscribe {
+        id: id.clone(), transcript_id: id.clone(), use_current_model: false,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::RetranscriptionStarted { id: opened, result: Err(error), .. }
+            if opened == id && !error.is_empty()));
+    assert_eq!(JobStore::open(root).unwrap().list().unwrap().len(), jobs_before);
+    session.tx.send(Request::DeleteHistory {
+        id: id.clone(), transcript_id: id.clone(), scope: service::HistoryDeleteScope::Audio,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryDeleted {
+            id: opened, scope: service::HistoryDeleteScope::Audio, versions, has_audio: false, result: Ok(message), ..
+        } if opened == id && versions.is_empty() && message.contains("Audio")));
+    assert!(retention::status(root, &id, crate::history::now()).unwrap().unwrap().audio_tracks.is_empty());
+    session.tx.send(Request::SearchLibrary {
+        request_id: 83, query: String::new(), offset: 0, limit: 10, filter: HistoryFilter::All,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryPage { request_id: 83, rows, unavailable: 0, .. } if rows.is_empty()));
+}
+
+#[test]
+fn legacy_unversioned_history_does_not_offer_unsupported_pins_or_retranscription() {
+    use utterlane_desktop::transcription::JobResult;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = JobStore::open(root).unwrap();
+    let selection = EngineSelection {
+        executable: root.join("missing-engine.exe"),
+        model: root.join("legacy-model.gguf"),
+        language: None,
+        resources: Default::default(),
+    };
+    let job = store.enqueue_take("dictation-12", &selection).unwrap();
+    let plain = JobResult {
+        raw: "Legacy words".into(),
+        corrected: "Legacy words.".into(),
+        recovery_warning: None,
+    };
+    fs::write(
+        root.join("transcription-jobs").join(&job.id).join("result.json"),
+        serde_json::to_vec(&plain).unwrap(),
+    ).unwrap();
+    let session = Session::open(root);
+    session.until(|event| matches!(event, Update::Ready));
+    session.tx.send(Request::SearchLibrary {
+        request_id: 91, query: String::new(), offset: 0, limit: 10, filter: HistoryFilter::All,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryPage { request_id: 91, rows, unavailable: 0, .. }
+            if rows.len() == 1 && rows[0].0 == job.id));
+    session.tx.send(Request::Open(job.id.clone())).unwrap();
+    session.until(|event| matches!(event,
+        Update::Detail { id, text, .. } if id == job.id && text == "Legacy words."));
+    session.until(|event| matches!(event,
+        Update::HistoryAudio {
+            id, transcript_id, versions, tracks, text_pinned: false, audio_pinned: false,
+            audio_cleanup_pending: false, can_pin_transcript: false, can_retranscribe: false, ..
+        } if id == job.id && transcript_id == job.id && versions.len() == 1 && tracks.is_empty()));
+    session.tx.send(Request::SetPinned {
+        id: job.id.clone(), transcript_id: job.id.clone(),
+        target: service::HistoryPinTarget::Transcript, pinned: true,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::Pinned { id, result: Err(error), .. }
+            if id == job.id && error.contains("no managed transcript receipt")));
+    session.tx.send(Request::Retranscribe {
+        id: job.id.clone(), transcript_id: job.id.clone(), use_current_model: false,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::RetranscriptionStarted { id, result: Err(error), .. }
+            if id == job.id && error.contains("no managed History entry")));
+    assert_eq!(store.list().unwrap().len(), 1);
+    session.tx.send(Request::DeleteHistory {
+        id: job.id.clone(), transcript_id: job.id.clone(), scope: service::HistoryDeleteScope::Transcript,
+    }).unwrap();
+    session.until(|event| matches!(event,
+        Update::HistoryDeleted {
+            id, scope: service::HistoryDeleteScope::Transcript, versions, has_audio: false, result: Ok(_), ..
+        } if id == job.id && versions.is_empty()));
+    assert_eq!(store.result(&job.id).unwrap(), None);
+    assert!(!root.join("transcription-jobs").join(&job.id).join("result.json").exists());
+}

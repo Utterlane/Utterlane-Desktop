@@ -413,7 +413,10 @@ impl ReadRequest {
                         continue;
                     } else if include_audio && entry.has_audio {
                         match retention::status(root, &entry.id, now()) {
-                            Ok(Some(status)) if !status.audio_tracks.is_empty() => {
+                            Ok(Some(status))
+                                if !status.audio_tracks.is_empty()
+                                    || status.audio_cleanup_pending =>
+                            {
                                 if title_matches { String::new() } else { continue; }
                             }
                             Ok(_) => continue,
@@ -591,10 +594,15 @@ impl ReadRequest {
                             result.recovery_warning.unwrap_or_else(|| "Completed local transcription".into()),
                             result.corrected,
                         ),
-                        None if retention::status(root, &root_id, now())?.is_some_and(|s| !s.audio_tracks.is_empty()) => {
-                            ("Audio only · no retained text".into(), String::new())
-                        }
-                        None => return Err(io::Error::other("The result was not retained or has expired.")),
+                        None => match retention::status(root, &root_id, now())? {
+                            Some(status) if !status.audio_tracks.is_empty() => {
+                                ("Audio only · no retained text".into(), String::new())
+                            }
+                            Some(status) if status.audio_cleanup_pending => {
+                                ("Audio cleanup pending".into(), String::new())
+                            }
+                            _ => return Err(io::Error::other("The result was not retained or has expired.")),
+                        },
                     }
                 };
                 #[cfg(any(test, feature = "workspace-ui"))]
@@ -775,7 +783,7 @@ pub(crate) fn run_reader(
             #[cfg(any(test, feature = "workspace-ui"))]
             let mut versions = versions;
             #[cfg(any(test, feature = "workspace-ui"))]
-            let (tracks, compressed_tracks, session_retry, audio_pinned) = {
+            let (tracks, compressed_tracks, session_retry, audio_pinned, audio_cleanup_pending, root_completed) = {
                 let status = retention::recovery_status(root, &id, now()).ok().flatten().unwrap_or_default();
                 let mut tracks = Vec::new();
                 let mut compressed_tracks = Vec::new();
@@ -788,7 +796,14 @@ pub(crate) fn run_reader(
                     }
                 }
                 let eligible = id.starts_with("take-") && tracks.contains(&0) && status.can_retry_archived_take();
-                (tracks, compressed_tracks, eligible, status.audio_pinned)
+                (
+                    tracks,
+                    compressed_tracks,
+                    eligible,
+                    status.audio_pinned,
+                    status.assets.audio_cleanup_pending,
+                    status.assets.completed,
+                )
             };
             #[cfg(not(any(test, feature = "workspace-ui")))]
             let (tracks, audio_pinned) = {
@@ -798,10 +813,16 @@ pub(crate) fn run_reader(
             #[cfg(not(any(test, feature = "workspace-ui")))]
             let _ = (versions, audio_pinned, &original_model, &current_model);
             #[cfg(any(test, feature = "workspace-ui"))]
-            let text_pinned = retention::status(root, &transcript_id, now())
-                .ok()
-                .flatten()
-                .is_some_and(|status| status.text_pinned);
+            let transcript_status = retention::status(root, &transcript_id, now()).ok().flatten();
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let text_pinned = transcript_status.as_ref().is_some_and(|status| status.text_pinned);
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let can_pin_transcript = transcript_status
+                .as_ref()
+                .is_some_and(|status| status.completed && status.has_text);
+            #[cfg(any(test, feature = "workspace-ui"))]
+            let can_retranscribe = root_completed
+                && store.get(&id).is_ok_and(|job| job.audio_parent.is_none());
             #[cfg(any(test, feature = "workspace-ui"))]
             for version in &mut versions {
                 version.selected = version.id == transcript_id;
@@ -820,6 +841,12 @@ pub(crate) fn run_reader(
                 text_pinned,
                 #[cfg(any(test, feature = "workspace-ui"))]
                 audio_pinned,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                audio_cleanup_pending,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                can_pin_transcript,
+                #[cfg(any(test, feature = "workspace-ui"))]
+                can_retranscribe,
                 #[cfg(any(test, feature = "workspace-ui"))]
                 original_model,
                 #[cfg(any(test, feature = "workspace-ui"))]

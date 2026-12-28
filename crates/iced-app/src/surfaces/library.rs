@@ -952,12 +952,14 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     let has_text = !d.text.trim().is_empty();
     let has_tracks = !app.audio_tracks.is_empty();
     let has_original = d.original.as_ref().is_some_and(|original| original.available);
-    let has_audio = has_tracks || has_original;
+    let cleanup_pending = d.audio_cleanup_pending;
     let inventory_loaded = app.detail_audio.inventory_loaded;
-    let contents = match (has_text, has_audio) {
+    let contents = match (has_text, has_tracks || has_original) {
         (true, true) => Some("Transcript and audio"),
+        (true, false) if cleanup_pending => Some("Transcript only · audio cleanup pending"),
         (true, false) if inventory_loaded => Some("Transcript only"),
         (false, true) => Some("Audio only"),
+        (false, false) if cleanup_pending => Some("Audio cleanup pending"),
         _ => None,
     };
     let can_delete = !d.delivery_fallback
@@ -992,6 +994,9 @@ pub fn detail(app: &App) -> Element<'_, Message> {
     }
     if d.audio_pinned {
         header = header.push(chip("Audio pinned"));
+    }
+    if cleanup_pending {
+        header = header.push(chip("Audio cleanup pending"));
     }
     let mut transcript_heading = row![strong("Transcript", 18.)].spacing(8).align_y(Center);
     if d.text_pinned {
@@ -1029,6 +1034,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         transcript = transcript.push(muted("No transcript text is available to copy, export or label."));
     }
     let can_pin_transcript = has_text
+        && d.can_pin_transcript
         && !d.queued
         && !d.delivery_fallback
         && !d.session_only
@@ -1044,7 +1050,10 @@ pub fn detail(app: &App) -> Element<'_, Message> {
             WorkspaceLook::Command,
             has_text.then_some(Message::SaveDetail)
         ),
-        named_action_button(
+    ]
+    .spacing(8);
+    if d.can_pin_transcript || d.text_pinned {
+        transcript_actions = transcript_actions.push(named_action_button(
             "pin-history-transcript",
             crate::workspace::standard_button_widget(
                 if d.text_pinned { "Unpin transcript" } else { "Pin transcript" },
@@ -1057,10 +1066,9 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 target: HistoryPinTarget::Transcript,
                 pinned: !d.text_pinned,
             }),
-        ),
-    ]
-    .spacing(8);
-    if has_tracks {
+        ));
+    }
+    if has_tracks && d.can_pin_transcript {
         let both_pinned = d.text_pinned && d.audio_pinned;
         transcript_actions = transcript_actions.push(named_action_button(
             "pin-history-both",
@@ -1082,7 +1090,7 @@ pub fn detail(app: &App) -> Element<'_, Message> {
         transcript = transcript.push(muted("Deleting from History…"));
     }
 
-    if !d.queued && !d.delivery_fallback && !d.session_only && !d.original_model.is_empty() {
+    if !d.queued && !d.delivery_fallback && !d.session_only && d.can_retranscribe {
         let source_available = has_tracks || has_original;
         let can_start = source_available
             && inventory_loaded
@@ -1246,8 +1254,20 @@ pub fn detail(app: &App) -> Element<'_, Message> {
                 audio = audio.push(muted("Complete timing was not saved for every track. Playback checks the sources when opened."));
             }
         }
-    } else if d.original.is_none() {
+    } else if d.original.is_none() && !cleanup_pending {
         audio = audio.push(muted(if inventory_loaded { "No audio tracks are available for this result." } else { "Checking for retained audio…" }));
+    }
+    if cleanup_pending {
+        audio = audio
+            .push(divider())
+            .push(muted("Audio removal is still pending. Delete the recording to finish removing the remaining files."));
+        if can_delete {
+            audio = audio.push(command(
+                "Delete remaining audio…",
+                WorkspaceLook::Danger,
+                Some(Message::ConfirmDeleteTranscript(d.id.clone())),
+            ));
+        }
     }
     if !app.detail_audio.notice.is_empty() {
         audio = audio.push(muted(app.detail_audio.notice.as_str()));

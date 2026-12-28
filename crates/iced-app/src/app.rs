@@ -1275,6 +1275,9 @@ pub struct Detail {
     pub versions: Vec<TranscriptVersion>,
     pub text_pinned: bool,
     pub audio_pinned: bool,
+    pub audio_cleanup_pending: bool,
+    pub can_pin_transcript: bool,
+    pub can_retranscribe: bool,
     pub original_model: String,
     pub current_model: Option<String>,
 }
@@ -3449,6 +3452,9 @@ impl App {
                     versions: Vec::new(),
                     text_pinned: false,
                     audio_pinned: false,
+                    audio_cleanup_pending: false,
+                    can_pin_transcript: false,
+                    can_retranscribe: false,
                     original_model: String::new(),
                     current_model: None,
                 });
@@ -3497,6 +3503,9 @@ impl App {
                     versions: Vec::new(),
                     text_pinned: false,
                     audio_pinned: false,
+                    audio_cleanup_pending: false,
+                    can_pin_transcript: false,
+                    can_retranscribe: false,
                     original_model: String::new(),
                     current_model: None,
                 });
@@ -3540,6 +3549,9 @@ impl App {
                 versions,
                 text_pinned,
                 audio_pinned,
+                audio_cleanup_pending,
+                can_pin_transcript,
+                can_retranscribe,
                 original_model,
                 current_model,
                 tracks,
@@ -3556,6 +3568,9 @@ impl App {
                     detail.versions = versions;
                     detail.text_pinned = text_pinned;
                     detail.audio_pinned = audio_pinned;
+                    detail.audio_cleanup_pending = audio_cleanup_pending;
+                    detail.can_pin_transcript = can_pin_transcript;
+                    detail.can_retranscribe = can_retranscribe;
                     detail.original_model = original_model;
                     detail.current_model = current_model;
                     self.audio_tracks = tracks.into_iter().map(|track| (track,if compressed_tracks.contains(&track) { AudioFormat::M4aAacLc } else { AudioFormat::Wav })).collect();
@@ -4365,7 +4380,7 @@ impl App {
         } else {
             detail.versions.len()
         };
-        let has_audio = !self.audio_tracks.is_empty();
+        let has_audio = !self.audio_tracks.is_empty() || detail.audio_cleanup_pending;
         let mut choices = Vec::new();
         if has_audio {
             choices.push(HistoryDeleteScope::Audio);
@@ -5231,6 +5246,9 @@ impl App {
                     versions: Vec::new(),
                     text_pinned: false,
                     audio_pinned: false,
+                    audio_cleanup_pending: false,
+                    can_pin_transcript: false,
+                    can_retranscribe: false,
                     original_model: String::new(),
                     current_model: None,
                 });
