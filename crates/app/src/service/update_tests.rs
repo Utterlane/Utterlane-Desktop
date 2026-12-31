@@ -185,6 +185,7 @@ fn harness() -> Harness {
         meter: RecordingAwareness::default(),
         hourly_reminders: true,
         capture: None,
+        capture_opening: None,
         interrupted_captures: BTreeMap::new(),
         interruption_recovery_ids: BTreeSet::new(),
         capture_error_cues: VecDeque::new(),
@@ -247,6 +248,8 @@ fn harness() -> Harness {
             std::env::consts::EXE_SUFFIX
         ))),
         fixture_fail_next_start: None,
+        fixture_start_gate: None,
+        fixture_fail_next_release: None,
     };
     Harness {
         _dir: dir,

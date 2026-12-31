@@ -19,6 +19,22 @@ struct Session {
 // Never let a failing test fall through to the host's default input or playback device.
 const SYNTHETIC_ROUTE: &str = "Utterlane controller QA input 84ad8f9b";
 
+struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+
+impl ReleaseOnDrop {
+    fn new(sender: mpsc::Sender<()>) -> Self {
+        Self(Some(sender))
+    }
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
 #[test]
 fn involuntary_stop_reports_the_cause_and_only_plays_after_input_release() {
     use service::{CaptureFailure, CapturePreservation};
@@ -312,6 +328,209 @@ fn invalid_input_or_storage_opens_setup_without_opening_a_route() {
 }
 
 #[test]
+fn opening_state_is_published_before_a_blocked_open_for_hud_home_and_shortcut_triggers() {
+    for entry in ["hud", "home", "shortcut"] {
+        let dir = tempfile::tempdir().unwrap();
+        Settings { microphone: Some(SYNTHETIC_ROUTE.into()), ..Default::default() }
+            .save(dir.path())
+            .unwrap();
+        let session = Session::with_inputs(
+            dir.path(),
+            || Ok(vec![SYNTHETIC_ROUTE.into()]),
+            |_| panic!("unexpected clipboard"),
+        );
+        session.until(|e| matches!(e, Update::Ready));
+        let (gate_entered_tx, gate_entered) = mpsc::channel();
+        let (open_release_tx, open_release_rx) = mpsc::channel();
+        let open_release = ReleaseOnDrop::new(open_release_tx);
+        let (released_tx, released) = mpsc::channel();
+        let (_unblock, drain) = mpsc::channel();
+        session.tx.send(Request::FixtureStartGate(gate_entered_tx, open_release_rx)).unwrap();
+        session
+            .tx
+            .send(Request::FixturePendingRoute(
+                released_tx,
+                drain,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            ))
+            .unwrap();
+        let trigger = || match entry {
+            "hud" => Request::StartFrom(service::CaptureOrigin::Hud),
+            "home" => Request::StartFrom(service::CaptureOrigin::Home),
+            _ => Request::Toggle,
+        };
+        session.tx.send(trigger()).unwrap();
+        session.until(|event| match event {
+            Update::FixtureCaptureOpened(_) => {
+                panic!("{entry}: capture opened before the opening state")
+            }
+            Update::Capture {
+                active,
+                can_stop,
+                can_start,
+                ready_to_capture,
+                status,
+                ..
+            } => {
+                assert!(!active);
+                assert!(can_stop);
+                assert!(!can_start);
+                assert!(!ready_to_capture);
+                assert_eq!(status, "Opening sources; awaiting first saved audio block");
+                true
+            }
+            _ => false,
+        });
+        gate_entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("service must be blocked after publishing the opening state");
+        if entry == "shortcut" {
+            // The second Toggle stops the same opening take instead of creating another.
+            session.tx.send(Request::Toggle).unwrap();
+        } else {
+            // A repeated Start from the same or another surface is ignored while opening.
+            session.tx.send(trigger()).unwrap();
+            session.tx.send(Request::Stop).unwrap();
+        }
+        drop(open_release);
+        released
+            .recv_timeout(Duration::from_secs(3))
+            .expect("queued Stop must release the opened input");
+        let mut opened = 0;
+        let mut became_active = false;
+        let mut cleared = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !cleared {
+            let event = session.events.recv_timeout(Duration::from_millis(500)).expect("workspace event");
+            match event {
+                Update::FixtureCaptureOpened(_) => opened += 1,
+                Update::Capture { active: true, .. } => became_active = true,
+                Update::Capture { active: false, can_stop: false, can_start: true, .. } => {
+                    cleared = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(opened, 1, "{entry}: duplicate trigger must not create a second take");
+        assert!(!became_active, "{entry}: Stop during opening must not mark capture active");
+        assert!(cleared, "{entry}: Stop must clear opening/release state cleanly");
+    }
+}
+
+#[test]
+fn audio_open_failure_after_opening_clears_the_opening_state_and_never_activates() {
+    use utterlane_audio_input::{InputError, InputStatus};
+    let dir = tempfile::tempdir().unwrap();
+    Settings { microphone: Some(SYNTHETIC_ROUTE.into()), ..Default::default() }
+        .save(dir.path())
+        .unwrap();
+    let session = Session::with_inputs(
+        dir.path(),
+        || Ok(vec![SYNTHETIC_ROUTE.into()]),
+        |_| panic!("unexpected clipboard"),
+    );
+    session.until(|e| matches!(e, Update::Ready));
+    let (released_tx, released) = mpsc::channel();
+    let (release_gate_tx, release_gate_rx) = mpsc::channel();
+    let release_gate = ReleaseOnDrop::new(release_gate_tx);
+    let routes = Arc::new(std::sync::Mutex::new(vec![InputStatus::Failed(InputError::Input(
+        "synthetic open failure".into(),
+    ))]));
+    session.tx.send(Request::FixtureFaultRoute(released_tx, release_gate_rx, routes)).unwrap();
+    session.tx.send(Request::StartFrom(service::CaptureOrigin::Hud)).unwrap();
+    let mut saw_opening = false;
+    let mut opened = false;
+    session.until_timeout(Duration::from_secs(3), |event| match event {
+        Update::Capture { active: true, .. } => panic!("failed open must not become active"),
+        Update::Capture {
+            active: false,
+            can_stop: true,
+            can_start: false,
+            status,
+            ..
+        } if status == "Opening sources; awaiting first saved audio block" => {
+            saw_opening = true;
+            false
+        }
+        Update::FixtureCaptureOpened(_) => {
+            assert!(saw_opening, "opening state must precede capture installation");
+            opened = true;
+            false
+        }
+        Update::CaptureInterrupted(alert) => {
+            assert!(saw_opening && opened);
+            assert!(!alert.started);
+            true
+        }
+        _ => false,
+    });
+    released.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(release_gate);
+    session.until(|event| matches!(event, Update::Capture {
+        active: false,
+        can_stop: false,
+        can_start: true,
+        ..
+    }));
+}
+
+#[test]
+fn release_registration_failure_preserves_notice_and_clears_opening_state() {
+    let dir = tempfile::tempdir().unwrap();
+    Settings { microphone: Some(SYNTHETIC_ROUTE.into()), ..Default::default() }
+        .save(dir.path())
+        .unwrap();
+    let session = Session::with_inputs(
+        dir.path(),
+        || Ok(vec![SYNTHETIC_ROUTE.into()]),
+        |_| panic!("unexpected clipboard"),
+    );
+    session.until(|e| matches!(e, Update::Ready));
+    session
+        .tx
+        .send(Request::FixtureFailNextRelease(
+            "synthetic release registration failure".into(),
+        ))
+        .unwrap();
+    session.tx.send(Request::StartFrom(service::CaptureOrigin::Home)).unwrap();
+    let mut saw_opening = false;
+    let mut saw_notice = false;
+    let mut interrupted = false;
+    session.until_timeout(Duration::from_secs(15), |event| match event {
+        Update::Capture { active: true, .. } => panic!("missing synthetic route became active"),
+        Update::Capture {
+            active: false,
+            can_stop: true,
+            can_start: false,
+            status,
+            ..
+        } if status == "Opening sources; awaiting first saved audio block" => {
+            if !saw_notice {
+                saw_opening = true;
+            }
+            false
+        }
+        Update::Notice(message)
+            if message.starts_with(
+                "Automatic journal release unavailable: synthetic release registration failure. Recording continues; use recovery to review the source.",
+            ) =>
+        {
+            assert!(saw_opening, "release registration runs after opening publication");
+            saw_notice = true;
+            false
+        }
+        Update::CaptureInterrupted(_) => {
+            interrupted = true;
+            false
+        }
+        Update::Capture { active: false, can_stop: false, can_start: true, .. } if saw_notice => true,
+        _ => false,
+    });
+    assert!(saw_opening && saw_notice && interrupted);
+}
+
+#[test]
 fn unavailable_durable_destination_fails_before_native_input_opens() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -320,11 +539,32 @@ fn unavailable_durable_destination_fails_before_native_input_opens() {
     let session = Session::with_inputs(root, || Ok(vec![SYNTHETIC_ROUTE.into()]), |_| panic!("unexpected clipboard"));
     session.until(|e| matches!(e, Update::Ready));
     session.tx.send(Request::Start).unwrap();
+    let mut saw_opening = false;
     session.until(|e| match e {
-        Update::RecordingSetupRequired { setup: RecordingSetup::StorageUnavailable, .. } => true,
-        Update::Capture { can_stop: true, .. } => panic!("input opened with an unavailable destination"),
+        Update::Capture {
+            active: false,
+            can_stop: true,
+            can_start: false,
+            status,
+            ..
+        } if status == "Opening sources; awaiting first saved audio block" => {
+            saw_opening = true;
+            false
+        }
+        Update::RecordingSetupRequired { setup: RecordingSetup::StorageUnavailable, .. } => {
+            assert!(saw_opening, "opening state must precede the setup failure");
+            false
+        }
+        Update::Capture { active: false, can_stop: false, can_start: true, .. } => {
+            assert!(saw_opening);
+            true
+        }
+        Update::Capture { active: true, .. } => {
+            panic!("input opened with an unavailable destination")
+        }
         _ => false,
     });
+    assert!(saw_opening);
     assert!(recording::discover(root).unwrap().is_empty());
 }
 
