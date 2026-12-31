@@ -24,11 +24,13 @@ use std::time::Instant;
 // stereo and less only at higher sample rates. Reserve it before opening the microphone.
 const BLOCK_COUNT: usize = 256;
 const BLOCK_SAMPLES: usize = 4096;
-// The first nonempty callback is flushed immediately so capture readiness and its
-// first durable write never wait for a full block or this coalescing cap. Later
-// partial blocks flush once they hold this much captured time. Devices with short
-// callbacks normally fill a block first at 48 kHz stereo; low sample rates flush
-// earlier instead of waiting for 4096 samples of latency.
+// The first block of the first nonempty callback (up to BLOCK_SAMPLES) is flushed
+// immediately so capture readiness and its first durable write never wait for a
+// full block or this coalescing cap. If one callback exceeds BLOCK_SAMPLES, only
+// its first chunk flushes immediately and the remainder follows the normal rules.
+// Later partial blocks flush once they hold this much captured time. Devices with
+// short callbacks normally fill a block first at 48 kHz stereo; low sample rates
+// flush earlier instead of waiting for 4096 samples of latency.
 const MAX_BLOCK_MS: u64 = 50;
 
 /// Format of the delivered, interleaved signed PCM16 samples. No resampling or channel mixing is performed.
@@ -177,8 +179,8 @@ struct Producer {
     free: Receiver<Vec<i16>>,
     filled: SyncSender<Block>,
     pending: Option<PendingBlock>,
-    // The first callback is sent immediately; subsequent partial callbacks use
-    // the full-block and MAX_BLOCK_MS coalescing rules.
+    // The first block chunk is sent immediately; any remainder of that callback
+    // and later callbacks use the full-block and MAX_BLOCK_MS coalescing rules.
     first_block_sent: bool,
 }
 
@@ -262,9 +264,10 @@ impl Producer {
             let frames = pending.samples.len() / channels;
             let duration_reached = (frames as u128) * 1000
                 >= u128::from(format.sample_rate) * u128::from(MAX_BLOCK_MS);
-            // Send the first callback as soon as it contains PCM so the durable
-            // sink and Ready status are not delayed up to MAX_BLOCK_MS. Only later
-            // blocks need the coalescing thresholds.
+            // Send the first block chunk as soon as it contains PCM so the durable
+            // sink and Ready status are not delayed up to MAX_BLOCK_MS. If this
+            // callback exceeds BLOCK_SAMPLES, remaining chunks keep the normal
+            // coalescing thresholds below.
             if !self.first_block_sent || pending.samples.len() >= limit || duration_reached {
                 if !self.send_pending() {
                     return;
