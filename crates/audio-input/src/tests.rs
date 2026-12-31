@@ -78,18 +78,21 @@ fn hud_measures_accepted_pcm_in_fixed_time_windows_across_callbacks_and_channels
             input.push(format, &[16_384i16, -16_384].repeat(3));
             input.push(format, &[i16::MIN; 8]);
             input.push(format, &[5i16; 8]);
+            // The first callback already flushed as its own 25 ms window; complete the
+            // final 50 ms coalesced block so its second near-silence window is observed too.
+            input.push(format, &[5i16; 8]);
             Ok(input)
         },
         |_, _| Ok(()),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while session.accepted_frames() < 16 && Instant::now() < deadline {
+    while session.accepted_frames() < 20 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    // Silence, half scale (-6.02 dBFS), full scale, and near silence on the -60..0 dBFS display scale.
-    assert_eq!(session.levels(), [0, 90, 100, 0]);
-    assert_eq!(session.stop(), Ok(16));
+    // Silence, half scale (-6.02 dBFS), full scale, and two near-silence windows on the -60..0 dBFS display scale.
+    assert_eq!(session.levels(), [0, 90, 100, 0, 0]);
+    assert_eq!(session.stop(), Ok(20));
 }
 
 #[test]
@@ -191,12 +194,13 @@ fn stop_drains_converted_frames_with_the_stream_format() {
     )
     .unwrap();
     assert_eq!(session.stop().unwrap(), 4);
+    // The first callback is delivered immediately; the second waits and flushes on stop.
     assert_eq!(
         rx.into_iter().collect::<Vec<_>>(),
-        [(
-            STEREO,
-            vec![-32_768, 32_767, 0, -16_384, 16_384, -16_384, 32_767, -32_768]
-        )]
+        [
+            (STEREO, vec![-32_768, 32_767, 0, -16_384]),
+            (STEREO, vec![16_384, -16_384, 32_767, -32_768]),
+        ]
     );
 }
 
@@ -566,7 +570,7 @@ fn stop_releases_source_before_waiting_for_storage_and_includes_final_callback()
     assert_eq!(drain.join().unwrap(), Ok(2));
     assert_eq!(
         writes.into_iter().collect::<Vec<_>>(),
-        [vec![1, -1, 2, -2]]
+        [vec![1, -1], vec![2, -2]]
     );
 }
 
@@ -727,7 +731,11 @@ fn partial_coalesced_block_flushes_all_samples_on_stop() {
     .unwrap();
     assert_eq!(session.stop(), Ok((callbacks * callback_frames) as u64));
     let blocks: Vec<Vec<i16>> = blocks.into_iter().collect();
-    assert_eq!(blocks.len(), 2, "one full block and one flushed tail");
+    assert_eq!(
+        blocks.iter().map(Vec::len).collect::<Vec<_>>(),
+        [callback_samples, BLOCK_SAMPLES, 1664],
+        "the first callback opens immediately, then one full block and one flushed tail"
+    );
     let flat: Vec<i16> = blocks.into_iter().flatten().collect();
     let expected: Vec<i16> = (1..=callbacks)
         .flat_map(|value| std::iter::repeat_n(value as i16, callback_samples))
@@ -763,6 +771,183 @@ fn format_change_flushes_pending_audio_for_both_formats() {
     assert_eq!(
         blocks,
         vec![(first, vec![1, 2, 3, 4]), (second, vec![5, 6])]
+    );
+}
+
+#[test]
+fn first_pcm_block_reaches_consumer_without_waiting_for_the_old_coalescing_threshold() {
+    let format = InputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    // 10 ms at 48 kHz stereo: well below the old 42.7 ms full block and 50 ms cap.
+    let first_frames = 480usize;
+    let first: Vec<i16> = (0..first_frames * 2)
+        .map(|sample| sample as i16 - 500)
+        .collect();
+    let expected = first.clone();
+    let (delivered, received) = mpsc::channel();
+    let session = launch(
+        move |mut input| {
+            input.push(format, &first);
+            Ok(input)
+        },
+        move |actual, samples| {
+            delivered
+                .send((actual, samples.to_vec()))
+                .map_err(|e| e.to_string())
+        },
+    )
+    .unwrap();
+    // The producer stays open: this block must not depend on stop/drop flushing.
+    let (actual, samples) = received
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the first callback must be delivered without waiting for the old threshold");
+    assert_eq!(actual, format);
+    assert_eq!(samples, expected);
+    assert!(samples.len() < BLOCK_SAMPLES);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while session.accepted_frames() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(session.accepted_frames(), first_frames as u64);
+    assert_eq!(session.status(), InputStatus::Ready);
+    assert_eq!(session.stop(), Ok(first_frames as u64));
+}
+
+#[test]
+fn later_blocks_still_coalesce_to_full_blocks_and_the_fifty_millisecond_cap() {
+    let full_format = InputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let callback_frames = 480usize;
+    let sample_count = callback_frames * 2;
+    let callbacks = 10usize;
+    let input: Vec<i16> = (0..callbacks * sample_count)
+        .map(|sample| (sample % 30_000) as i16)
+        .collect();
+    let expected = input.clone();
+    let (out, blocks) = mpsc::channel();
+    let full_session = launch(
+        move |mut input_producer| {
+            let epoch = Instant::now();
+            for index in 0..callbacks {
+                let start = index * sample_count;
+                input_producer.push_at(
+                    full_format,
+                    &input[start..start + sample_count],
+                    epoch + Duration::from_millis(index as u64 * 10),
+                );
+            }
+            Ok(input_producer)
+        },
+        move |_, samples| out.send(samples.to_vec()).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert_eq!(
+        full_session.stop(),
+        Ok((callbacks * callback_frames) as u64)
+    );
+    let blocks: Vec<Vec<i16>> = blocks.into_iter().collect();
+    assert_eq!(
+        blocks.iter().map(Vec::len).collect::<Vec<_>>(),
+        [960, 4096, 4096, 448],
+        "only the first callback flushes early; later blocks fill to 4096 samples"
+    );
+    assert_eq!(blocks.into_iter().flatten().collect::<Vec<_>>(), expected);
+
+    let capped_format = InputFormat {
+        sample_rate: 16_000,
+        channels: 1,
+    };
+    let capped_frames = 100usize;
+    let capped_callbacks = 11usize;
+    let capped_input: Vec<i16> = (0..capped_callbacks * capped_frames)
+        .map(|sample| (sample % 20_000) as i16)
+        .collect();
+    let capped_expected = capped_input.clone();
+    let (out, blocks) = mpsc::channel();
+    let capped_session = launch(
+        move |mut input_producer| {
+            let epoch = Instant::now();
+            for index in 0..capped_callbacks {
+                let start = index * capped_frames;
+                input_producer.push_at(
+                    capped_format,
+                    &capped_input[start..start + capped_frames],
+                    epoch + Duration::from_millis(index as u64 * 7),
+                );
+            }
+            Ok(input_producer)
+        },
+        move |_, samples| out.send(samples.to_vec()).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert_eq!(
+        capped_session.stop(),
+        Ok((capped_callbacks * capped_frames) as u64)
+    );
+    let blocks: Vec<Vec<i16>> = blocks.into_iter().collect();
+    assert_eq!(
+        blocks.iter().map(Vec::len).collect::<Vec<_>>(),
+        [100, 800, 200],
+        "later low-rate callbacks still flush at the 50 ms cap and at stop"
+    );
+    assert_eq!(
+        blocks.into_iter().flatten().collect::<Vec<_>>(),
+        capped_expected
+    );
+}
+
+#[test]
+fn first_flush_preserves_every_sample_across_mixed_callbacks_and_final_partial_flush() {
+    let format = InputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    // Short callback, oversized callback, partial odd-frame callbacks, then a partial tail.
+    let callback_frames = [5usize, 2500, 480, 7, 1200, 1, 1024, 13];
+    let total_frames: usize = callback_frames.iter().sum();
+    let total_samples = total_frames * 2;
+    let master: Vec<i16> = (0..total_samples)
+        .map(|sample| (((sample * 97) % 60_000) as i32 - 30_000) as i16)
+        .collect();
+    let expected = master.clone();
+    let (out, blocks) = mpsc::channel();
+    let session = launch(
+        move |mut input_producer| {
+            let epoch = Instant::now();
+            let mut frame = 0usize;
+            for (index, &frames) in callback_frames.iter().enumerate() {
+                let start = frame * 2;
+                let end = start + frames * 2;
+                input_producer.push_at(
+                    format,
+                    &master[start..end],
+                    epoch + Duration::from_millis(index as u64 * 10),
+                );
+                frame += frames;
+            }
+            Ok(input_producer)
+        },
+        move |actual, samples| {
+            assert_eq!(actual, format);
+            out.send(samples.to_vec()).map_err(|e| e.to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(session.stop(), Ok(total_frames as u64));
+    let blocks: Vec<Vec<i16>> = blocks.into_iter().collect();
+    assert_eq!(
+        blocks.iter().map(Vec::len).collect::<Vec<_>>(),
+        [10, 4096, 4096, 2258],
+        "the first callback, two full blocks, and the final partial flush"
+    );
+    assert_eq!(
+        blocks.into_iter().flatten().collect::<Vec<_>>(),
+        expected,
+        "all interleaved samples must match the input exactly and in order"
     );
 }
 

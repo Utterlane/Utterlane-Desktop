@@ -19,14 +19,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 // 2 MiB of reusable PCM space (256 blocks of 4096 mono samples or 8192 bytes each)
-// independent of session duration. Callbacks are coalesced into full blocks, so
-// this holds about 10.9 s at 48 kHz stereo and less only at higher sample rates.
-// Reserve it before opening the microphone.
+// independent of session duration. After the first callback flushes immediately,
+// callbacks are coalesced into full blocks, so this holds about 10.9 s at 48 kHz
+// stereo and less only at higher sample rates. Reserve it before opening the microphone.
 const BLOCK_COUNT: usize = 256;
 const BLOCK_SAMPLES: usize = 4096;
-// Flush a partial coalesced block once it holds this much captured time. Devices
-// with short callbacks normally fill a block first at 48 kHz stereo; low sample
-// rates flush earlier instead of waiting for 4096 samples of latency.
+// The first nonempty callback is flushed immediately so capture readiness and its
+// first durable write never wait for a full block or this coalescing cap. Later
+// partial blocks flush once they hold this much captured time. Devices with short
+// callbacks normally fill a block first at 48 kHz stereo; low sample rates flush
+// earlier instead of waiting for 4096 samples of latency.
 const MAX_BLOCK_MS: u64 = 50;
 
 /// Format of the delivered, interleaved signed PCM16 samples. No resampling or channel mixing is performed.
@@ -175,6 +177,9 @@ struct Producer {
     free: Receiver<Vec<i16>>,
     filled: SyncSender<Block>,
     pending: Option<PendingBlock>,
+    // The first callback is sent immediately; subsequent partial callbacks use
+    // the full-block and MAX_BLOCK_MS coalescing rules.
+    first_block_sent: bool,
 }
 
 impl Drop for Producer {
@@ -257,7 +262,10 @@ impl Producer {
             let frames = pending.samples.len() / channels;
             let duration_reached = (frames as u128) * 1000
                 >= u128::from(format.sample_rate) * u128::from(MAX_BLOCK_MS);
-            if pending.samples.len() >= limit || duration_reached {
+            // Send the first callback as soon as it contains PCM so the durable
+            // sink and Ready status are not delayed up to MAX_BLOCK_MS. Only later
+            // blocks need the coalescing thresholds.
+            if !self.first_block_sent || pending.samples.len() >= limit || duration_reached {
                 if !self.send_pending() {
                     return;
                 }
@@ -282,7 +290,10 @@ impl Producer {
             samples: pending.samples,
             captured: pending.captured,
         }) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.first_block_sent = true;
+                true
+            }
             Err(TrySendError::Disconnected(_)) => {
                 self.state
                     .fail(InputError::Consumer("consumer disconnected".into()));
@@ -392,6 +403,7 @@ where
                 free,
                 filled,
                 pending: None,
+                first_block_sent: false,
             };
             let result = guard_native(|| {
                 let stream = open(input)?;
