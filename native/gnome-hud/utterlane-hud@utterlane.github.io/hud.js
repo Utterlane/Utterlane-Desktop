@@ -340,11 +340,13 @@ export class Hud {
             const finishing = state.progressKind !== 'unavailable';
             const elapsed = state.elapsed < 60 ? `${state.elapsed}s` :
                 `${Math.floor(state.elapsed / 60)}min ${state.elapsed % 60}s`;
+            const actionName = stopAvailable ? 'Stop recording' : 'Start recording';
             this.cancelActive = stopAvailable;
             this.capturing = stopAvailable;
             this.record.set_label(stopAvailable ? '■' : '●');
-            this.record.accessible_name = stopAvailable ? 'Stop recording' : 'Start recording';
-            this.record.tooltip_text = this.record.accessible_name;
+            this.record.accessible_name = actionName;
+            this.record.tooltip_text = actionName;
+            this.dot.accessible_name = actionName;
             // Opening exposes Stop without claiming the active recording palette/timer.
             this.record.style_class = recording
                 ? 'utterlane-button utterlane-record utterlane-recording'

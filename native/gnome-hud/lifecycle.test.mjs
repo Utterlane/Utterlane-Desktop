@@ -806,6 +806,31 @@ delete globalThis.stage;
         assert.equal(controls.modeButtons[0].reactive, false, 'opening keeps live mode protection');
         stockClick(controls.record);
         assert.deepEqual(calls.splice(0), [[12, 'Stop', {}]]);
+        // The collapsed dot exposes the same dynamic action name as the opcode it sends.
+        for (const [capture, expectedOpcode, expectedName] of [
+            ['idle', 'Record', 'Start recording'],
+            ['starting', 'Stop', 'Stop recording'],
+            ['recording', 'Stop', 'Stop recording'],
+        ]) {
+            controls.present({...base, revision: 18, capture, status: capture === 'idle' ? 'Ready' : 'Opening',
+                elapsed: 0}, {reveal: 0});
+            assert.equal(controls.dot.accessible_name, expectedName, `${capture}: collapsed dot accessible name`);
+            calls.splice(0);
+            const [x, y] = controls.dot.get_transformed_position();
+            const [w, h] = controls.dot.get_transformed_size();
+            const point = [x + w / 2, y + h / 2];
+            const device = 'dot pointer';
+            const press = controls.dot.handlers.get('button-press-event');
+            assert.equal(press(controls.dot, {get_button: () => 1, get_coords: () => point,
+                get_source_device: () => device}), Clutter.EVENT_STOP);
+            assert.equal(controls.press.opcode, expectedOpcode, `${capture}: collapsed dot opcode`);
+            assert.equal(controls.gesture({
+                type: () => Clutter.EventType.BUTTON_RELEASE,
+                get_coords: () => point, get_button: () => 1, get_source_device: () => device,
+            }), Clutter.EVENT_STOP);
+            assert.deepEqual(calls.splice(0), [[12, expectedOpcode, {}]],
+                `${capture}: collapsed dot sends its advertised action`);
+        }
         controls.destroy();
     }
 
