@@ -188,6 +188,7 @@ fn harness() -> Harness {
         hourly_reminders: true,
         capture: None,
         capture_opening: None,
+        capture_opening_started_at: None,
         interrupted_captures: BTreeMap::new(),
         interruption_recovery_ids: BTreeSet::new(),
         capture_error_cues: VecDeque::new(),

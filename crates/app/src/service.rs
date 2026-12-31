@@ -1013,6 +1013,7 @@ pub(crate) fn run_with_platform(
         hourly_reminders: true,
         capture: None,
         capture_opening: None,
+        capture_opening_started_at: None,
         interrupted_captures: BTreeMap::new(),
         interruption_recovery_ids: BTreeSet::new(),
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -1539,6 +1540,9 @@ struct Service {
     /// Opening is visible with Stop reachable before any capture handle exists, then either
     /// installs the handle or clears back to the previous state on failure.
     capture_opening: Option<OpeningCapture>,
+    /// When the displayed opening began; kept through install until first PCM,
+    /// release, or failure so delayed discard presses can be validated.
+    capture_opening_started_at: Option<Instant>,
     stop_tail: Option<StopTail>,
     capture_ready: bool,
     #[cfg(test)]
@@ -2504,6 +2508,7 @@ impl Service {
         // target the same take once it exists and stale confirmations cannot leak.
         self.capture_generation = self.capture_generation.wrapping_add(1);
         self.capture_opening = Some(kind);
+        self.capture_opening_started_at = Some(Instant::now());
         self.publish_capture();
     }
 
@@ -2518,6 +2523,7 @@ impl Service {
 
     fn discard_capture_opening(&mut self) {
         if self.capture_opening.take().is_some() {
+            self.capture_opening_started_at = None;
             #[cfg(test)]
             if let Some((entered, release)) = self.fixture_failure_publication_gate.take() {
                 let _ = entered.send(());
@@ -4591,6 +4597,7 @@ impl Service {
     fn stop_capture(&mut self, transcribe: bool, discard: bool, fault: Option<CaptureFailure>) -> io::Result<()> {
         #[cfg(any(test, feature = "workspace-ui"))]
         let requested_stop = self.stop_tail.is_some();
+        self.capture_opening_started_at = None;
         self.stop_tail = None;
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
@@ -5028,6 +5035,7 @@ impl Service {
             match take.status() {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
+                    self.capture_opening_started_at = None;
                     #[cfg(any(test, feature = "workspace-ui"))]
                     if !_id.is_empty() {
                         self.send(Update::DiagnosticTake(format!("take-{_id}")));
@@ -6642,13 +6650,17 @@ impl Service {
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::DiscardActive { generation, key, at } => {
                 // A double-press sent while the opening UI was visible can age past
-                // 500 ms behind a slow blocking open. Accept that opening confirmation
-                // regardless of its queue delay; an active take keeps the normal window.
-                let opening = self.capture.is_some() && !self.capture_ready;
+                // 500 ms behind a slow blocking open. Accept it when the press occurred
+                // after this opening began; stale presses from before the opening and
+                // active-take presses keep the normal 500 ms window.
+                let during_opening = self.capture.is_some() && !self.capture_ready
+                    && self
+                        .capture_opening_started_at
+                        .is_some_and(|started| at >= started);
                 if self.capture_generation == generation
                     && self.settings.discard_key == key
                     && key != utterlane_desktop::settings::DiscardKey::Off
-                    && (opening || at.elapsed() <= Duration::from_millis(500))
+                    && (during_opening || at.elapsed() <= Duration::from_millis(500))
                 {
                     self.stop_capture(false, true, None)?;
                 }

@@ -652,7 +652,7 @@ fn opening_expired_discard_active_discards_without_activation() {
 fn opening_invalid_discard_active_is_ignored() {
     use utterlane_desktop::settings::DiscardKey;
 
-    for invalid in ["generation", "off"] {
+    for invalid in ["generation", "off", "stale"] {
         let dir = tempfile::tempdir().unwrap();
         Settings {
             microphone: Some(SYNTHETIC_ROUTE.into()),
@@ -705,17 +705,21 @@ fn opening_invalid_discard_active_is_ignored() {
         gate_entered
             .recv_timeout(Duration::from_secs(2))
             .expect("service must be blocked after publishing the opening state");
-        let (requested_generation, key) = if invalid == "generation" {
-            (generation.wrapping_add(1), DiscardKey::Escape)
-        } else {
-            (generation, DiscardKey::Off)
+        let (requested_generation, key, at) = match invalid {
+            "generation" => (generation.wrapping_add(1), DiscardKey::Escape, Instant::now()),
+            "off" => (generation, DiscardKey::Off, Instant::now()),
+            _ => (
+                generation,
+                DiscardKey::Escape,
+                Instant::now() - Duration::from_secs(2),
+            ),
         };
         session
             .tx
             .send(Request::DiscardActive {
                 generation: requested_generation,
                 key,
-                at: Instant::now(),
+                at,
             })
             .unwrap();
         drop(open_release);
