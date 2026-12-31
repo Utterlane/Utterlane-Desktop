@@ -19,9 +19,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 // 2 MiB of reusable PCM space (256 blocks of 4096 mono samples or 8192 bytes each)
-// independent of session duration. After the first callback flushes immediately,
-// callbacks are coalesced into full blocks, so this holds about 10.9 s at 48 kHz
-// stereo and less only at higher sample rates. Reserve it before opening the microphone.
+// independent of session duration. Only the first chunk of the first nonempty
+// callback, up to BLOCK_SAMPLES, flushes immediately; remaining chunks and later
+// callbacks follow normal full-block and 50 ms coalescing, so this holds about
+// 10.9 s at 48 kHz stereo and less only at higher sample rates. Reserve it before
+// opening the microphone.
 const BLOCK_COUNT: usize = 256;
 const BLOCK_SAMPLES: usize = 4096;
 // The first block of the first nonempty callback (up to BLOCK_SAMPLES) is flushed
