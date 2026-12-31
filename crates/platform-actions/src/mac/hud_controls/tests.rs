@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn opening_state_keeps_stop_available_and_announces_the_real_status_without_recording() {
+    assert_eq!(
+        HudCaptureState::from_workspace(false, true, false),
+        HudCaptureState::Opening
+    );
+    assert_eq!(
+        HudCaptureState::from_workspace(true, true, false),
+        HudCaptureState::Recording
+    );
+    assert_eq!(
+        HudCaptureState::from_workspace(false, false, true),
+        HudCaptureState::Idle
+    );
+    assert_eq!(
+        HudCaptureState::from_workspace(false, false, false),
+        HudCaptureState::Unavailable
+    );
+    let opening = HudCaptureState::Opening;
+    assert!(opening.allows(HudAction::Stop));
+    assert!(opening.allows(HudAction::CancelRecording));
+    assert!(!opening.allows(HudAction::Record));
+    let audio = "Opening sources; awaiting first saved audio block";
+    let lecture = "Opening Lecture sources · no audio or captions retained";
+    assert_eq!(announcement(opening, false, audio, None), audio);
+    assert_eq!(announcement(opening, false, lecture, None), lecture);
+    assert_eq!(announcement(opening, false, "", None), "Opening audio input");
+    assert_ne!(announcement(opening, false, audio, None), "Recording controls active");
+    assert_eq!(
+        announcement(HudCaptureState::Recording, false, "Recording", None),
+        "Recording controls active"
+    );
+    assert_eq!(
+        announcement(HudCaptureState::Idle, false, "Ready", None),
+        "Floating controls ready"
+    );
+    assert_eq!(
+        announcement(HudCaptureState::Unavailable, false, "Unavailable", None),
+        "Recording unavailable"
+    );
+}
+
+#[test]
 fn recognition_announcements_follow_stage_without_narrating_each_preview() {
     let active = HudCaptureState::Recording;
     assert_eq!(

@@ -84,13 +84,11 @@ impl App {
         {
             return Ok(());
         }
-        let capture = if self.workspace.can_stop {
-            HudCaptureState::Recording
-        } else if self.workspace.can_start {
-            HudCaptureState::Idle
-        } else {
-            HudCaptureState::Unavailable
-        };
+        let capture = HudCaptureState::from_workspace(
+            self.workspace.active,
+            self.workspace.can_stop,
+            self.workspace.can_start,
+        );
         let dark = self.dark();
         let now = Instant::now();
         let finishing = self.hud_finishing.visible(self.workspace.can_stop);

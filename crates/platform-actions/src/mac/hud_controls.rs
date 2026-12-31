@@ -24,15 +24,37 @@ pub enum HudAction {
 pub enum HudCaptureState {
     Unavailable,
     Idle,
+    Opening,
     Recording,
 }
 
 impl HudCaptureState {
+    /// Map the controller snapshot without treating an opening capture as an
+    /// active recording. Opening still owns Stop and Cancel until the first PCM.
+    pub const fn from_workspace(active: bool, can_stop: bool, can_start: bool) -> Self {
+        if active {
+            Self::Recording
+        } else if can_stop {
+            Self::Opening
+        } else if can_start {
+            Self::Idle
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    pub(super) const fn has_take(self) -> bool {
+        matches!(self, Self::Opening | Self::Recording)
+    }
+
+    pub(super) const fn is_recording(self) -> bool {
+        matches!(self, Self::Recording)
+    }
+
     pub(super) fn allows(self, action: HudAction) -> bool {
         match action {
             HudAction::Record => self == Self::Idle,
-            HudAction::Stop => self == Self::Recording,
-            HudAction::CancelRecording => self == Self::Recording,
+            HudAction::Stop | HudAction::CancelRecording => self.has_take(),
             _ => true,
         }
     }
@@ -49,6 +71,12 @@ pub(super) fn announcement<'a>(
             "Transcribing"
         } else if capture == HudCaptureState::Idle {
             "Floating controls ready"
+        } else if capture == HudCaptureState::Opening {
+            if status.trim().is_empty() {
+                "Opening audio input"
+            } else {
+                status
+            }
         } else {
             "Recording unavailable"
         };
