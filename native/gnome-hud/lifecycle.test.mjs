@@ -782,6 +782,30 @@ delete globalThis.stage;
         assert.equal(controls.cancel.visible, false);
         assert.equal(controls.record.style_class.includes('utterlane-recording'), false);
         assert.equal(controls.record.style_class.includes('utterlane-record'), true);
+        // Opening (starting) exposes the normal Stop action and the real service status,
+        // without recording colors, elapsed timer, waveform or active-recording styling.
+        controls.present({...base, revision: 16, capture: 'starting', mode: 'Dictation',
+            status: 'Opening sources; awaiting first saved audio block', elapsed: 0}, {reveal: 1});
+        assert.equal(controls.record.label, '■');
+        assert.equal(controls.record.accessible_name, 'Stop recording');
+        assert.equal(controls.record.tooltip_text, 'Stop recording');
+        assert.equal(controls.record.reactive, true);
+        assert.equal(controls.record.style_class.includes('utterlane-recording'), false);
+        assert.equal(controls.status.text, 'Dictation');
+        assert.equal(controls.detail.text, 'Opening sources; awaiting first saved audio block');
+        assert.equal(controls.cancel.visible, true);
+        calls.splice(0);
+        stockClick(controls.record);
+        assert.deepEqual(calls.splice(0), [[12, 'Stop', {}]]);
+        controls.present({...base, revision: 17, capture: 'starting', mode: 'Lecture',
+            status: 'Opening Lecture sources · no audio or captions retained', elapsed: 0}, {reveal: 1});
+        assert.equal(controls.record.accessible_name, 'Stop recording');
+        assert.equal(controls.record.reactive, true);
+        assert.equal(controls.status.text, 'Lecture');
+        assert.equal(controls.detail.text, 'Opening Lecture sources · no audio or captions retained');
+        assert.equal(controls.modeButtons[0].reactive, false, 'opening keeps live mode protection');
+        stockClick(controls.record);
+        assert.deepEqual(calls.splice(0), [[12, 'Stop', {}]]);
         controls.destroy();
     }
 

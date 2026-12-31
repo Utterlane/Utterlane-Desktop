@@ -184,6 +184,16 @@ pub enum Capture {
     StopTail,
 }
 
+/// Preserve a real service opening status (including captions-only Lecture)
+/// and fall back without echoing non-opening text such as private route paths.
+pub fn opening_status(service_status: &str) -> &str {
+    if service_status.starts_with("Opening ") {
+        service_status
+    } else {
+        "Opening audio input…"
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub instance: String,
@@ -687,7 +697,12 @@ impl Endpoint {
             Command::KeyboardLeave(_) => Receipt::Dispatch,
             _ if epoch != current_epoch => Receipt::Stale,
             Command::Record if capture != Capture::Idle => Receipt::Unavailable,
-            Command::Stop if !matches!(capture, Capture::Recording | Capture::StopTail) => {
+            Command::Stop
+                if !matches!(
+                    capture,
+                    Capture::Starting | Capture::Recording | Capture::StopTail
+                ) =>
+            {
                 Receipt::Unavailable
             }
             Command::CancelRecording
