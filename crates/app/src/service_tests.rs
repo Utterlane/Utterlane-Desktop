@@ -534,6 +534,466 @@ fn queued_stop_toggle_cancel_and_discard_during_ready_opening_never_activate_or_
 }
 
 #[test]
+fn opening_expired_discard_active_discards_without_activation() {
+    use utterlane_audio_input::cue::Kind;
+    use utterlane_desktop::settings::DiscardKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    Settings {
+        microphone: Some(SYNTHETIC_ROUTE.into()),
+        discard_key: DiscardKey::Escape,
+        ..Default::default()
+    }
+    .save(dir.path())
+    .unwrap();
+    let session = Session::with_inputs(
+        dir.path(),
+        || Ok(vec![SYNTHETIC_ROUTE.into()]),
+        |_| panic!("unexpected clipboard"),
+    );
+    session.until(|e| matches!(e, Update::Ready));
+    let (gate_entered_tx, gate_entered) = mpsc::channel();
+    let (open_release_tx, open_release_rx) = mpsc::channel();
+    let open_release = ReleaseOnDrop::new(open_release_tx);
+    let (released_tx, released) = mpsc::channel();
+    let (drain_tx, drain) = mpsc::channel();
+    let ready = Arc::new(AtomicBool::new(false));
+    session.tx.send(Request::FixtureStartGate(gate_entered_tx, open_release_rx)).unwrap();
+    session
+        .tx
+        .send(Request::FixturePendingRoute(
+            released_tx,
+            drain,
+            ready.clone(),
+            None,
+        ))
+        .unwrap();
+    session.tx.send(Request::StartFrom(service::CaptureOrigin::Hud)).unwrap();
+    let (mut saw_opening, mut generation) = (false, None);
+    session.until(|event| {
+        match event {
+            Update::FixtureCaptureOpened(_) => {
+                panic!("capture opened before the blocked gate")
+            }
+            Update::Capture {
+                active,
+                can_stop,
+                can_start,
+                status,
+                ..
+            } if status == "Opening sources; awaiting first saved audio block" => {
+                assert!(!active && can_stop && !can_start);
+                saw_opening = true;
+            }
+            Update::CaptureGeneration(Some(current)) => generation = Some(current),
+            _ => {}
+        }
+        saw_opening && generation.is_some()
+    });
+    let generation = generation.unwrap();
+    gate_entered
+        .recv_timeout(Duration::from_secs(2))
+        .expect("service must be blocked after publishing the opening state");
+    let at = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while at.elapsed() <= Duration::from_millis(500) {
+        assert!(Instant::now() < deadline, "opening gate must let the discard window expire");
+        thread::sleep(Duration::from_millis(10));
+    }
+    ready.store(true, Ordering::Release);
+    session
+        .tx
+        .send(Request::DiscardActive {
+            generation,
+            key: DiscardKey::Escape,
+            at,
+        })
+        .unwrap();
+    drop(open_release);
+    released
+        .recv_timeout(Duration::from_secs(3))
+        .expect("an expired double-press discard from the slow opening must release the input");
+    let mut opened = 0;
+    let mut active = false;
+    let mut started_cue = false;
+    let mut tail = false;
+    let mut idle = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !idle {
+        let event = session
+            .events
+            .recv_timeout(Duration::from_millis(500))
+            .expect("workspace event");
+        match event {
+            Update::FixtureCaptureOpened(_) => opened += 1,
+            Update::Capture { active: true, .. } => active = true,
+            Update::Capture { status, .. } if status == "Recording · finishing capture…" => {
+                tail = true;
+            }
+            Update::FixtureCue(Kind::Started) => started_cue = true,
+            Update::Capture {
+                active: false,
+                can_stop: false,
+                can_start: true,
+                ..
+            } => idle = true,
+            _ => {}
+        }
+    }
+    assert_eq!(opened, 1, "exactly one opening take");
+    assert!(!active, "expired opening discard must never publish active capture");
+    assert!(!started_cue, "expired opening discard must not play the start cue");
+    assert!(!tail, "expired opening discard must not enter the 500 ms tail");
+    assert!(idle, "expired opening discard must clear the opening state");
+    drop(drain_tx);
+}
+
+#[test]
+fn opening_invalid_discard_active_is_ignored() {
+    use utterlane_desktop::settings::DiscardKey;
+
+    for invalid in ["generation", "off"] {
+        let dir = tempfile::tempdir().unwrap();
+        Settings {
+            microphone: Some(SYNTHETIC_ROUTE.into()),
+            discard_key: DiscardKey::Escape,
+            ..Default::default()
+        }
+        .save(dir.path())
+        .unwrap();
+        let session = Session::with_inputs(
+            dir.path(),
+            || Ok(vec![SYNTHETIC_ROUTE.into()]),
+            |_| panic!("unexpected clipboard"),
+        );
+        session.until(|e| matches!(e, Update::Ready));
+        let (gate_entered_tx, gate_entered) = mpsc::channel();
+        let (open_release_tx, open_release_rx) = mpsc::channel();
+        let open_release = ReleaseOnDrop::new(open_release_tx);
+        let (released_tx, released) = mpsc::channel();
+        let (drain_tx, drain) = mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(false));
+        session.tx.send(Request::FixtureStartGate(gate_entered_tx, open_release_rx)).unwrap();
+        session
+            .tx
+            .send(Request::FixturePendingRoute(
+                released_tx,
+                drain,
+                ready,
+                None,
+            ))
+            .unwrap();
+        session.tx.send(Request::StartFrom(service::CaptureOrigin::Hud)).unwrap();
+        let (mut saw_opening, mut generation) = (false, None);
+        session.until(|event| {
+            match event {
+                Update::Capture {
+                    active,
+                    can_stop,
+                    status,
+                    ..
+                } if status == "Opening sources; awaiting first saved audio block" => {
+                    assert!(!active && can_stop);
+                    saw_opening = true;
+                }
+                Update::CaptureGeneration(Some(current)) => generation = Some(current),
+                _ => {}
+            }
+            saw_opening && generation.is_some()
+        });
+        let generation = generation.unwrap();
+        gate_entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("service must be blocked after publishing the opening state");
+        let (requested_generation, key) = if invalid == "generation" {
+            (generation.wrapping_add(1), DiscardKey::Escape)
+        } else {
+            (generation, DiscardKey::Off)
+        };
+        session
+            .tx
+            .send(Request::DiscardActive {
+                generation: requested_generation,
+                key,
+                at: Instant::now(),
+            })
+            .unwrap();
+        drop(open_release);
+        session.until_timeout(Duration::from_secs(3), |event| {
+            matches!(event, Update::FixtureCaptureOpened(_))
+        });
+        session.tx.send(Request::RefreshInputs).unwrap();
+        session.until_timeout(Duration::from_secs(3), |event| {
+            matches!(event, Update::Inputs(_))
+        });
+        assert!(
+            matches!(released.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "{invalid}: invalid discard confirmation must not release the opening input"
+        );
+        session.tx.send(Request::Stop).unwrap();
+        released
+            .recv_timeout(Duration::from_secs(3))
+            .expect("a valid Stop must release the opening input");
+        session.until_timeout(Duration::from_secs(3), |event| {
+            matches!(event, Update::Capture {
+                active: false,
+                can_stop: false,
+                can_start: true,
+                ..
+            })
+        });
+        drop(drain_tx);
+    }
+}
+
+#[test]
+fn opening_ready_promotion_absorbs_queued_stop_actions() {
+    use utterlane_audio_input::cue::Kind;
+    use utterlane_desktop::settings::DiscardKey;
+
+    for action in ["stop", "toggle", "cancel", "discard"] {
+        let dir = tempfile::tempdir().unwrap();
+        Settings {
+            microphone: Some(SYNTHETIC_ROUTE.into()),
+            discard_key: DiscardKey::Escape,
+            ..Default::default()
+        }
+        .save(dir.path())
+        .unwrap();
+        let session = Session::with_inputs(
+            dir.path(),
+            || Ok(vec![SYNTHETIC_ROUTE.into()]),
+            |_| panic!("unexpected clipboard"),
+        );
+        session.until(|e| matches!(e, Update::Ready));
+        let (released_tx, released) = mpsc::channel();
+        let (drain_tx, drain) = mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(false));
+        let (promotion_entered_tx, promotion_entered) = mpsc::channel();
+        let (promotion_release_tx, promotion_release_rx) = mpsc::channel();
+        let promotion_release = ReleaseOnDrop::new(promotion_release_tx);
+        session
+            .tx
+            .send(Request::FixtureReadyPromotionGate(
+                promotion_entered_tx,
+                promotion_release_rx,
+            ))
+            .unwrap();
+        session
+            .tx
+            .send(Request::FixturePendingRoute(
+                released_tx,
+                drain,
+                ready.clone(),
+                None,
+            ))
+            .unwrap();
+        session.tx.send(Request::StartFrom(service::CaptureOrigin::Hud)).unwrap();
+        let (mut saw_opening, mut generation, mut opened) = (false, None, false);
+        session.until_timeout(Duration::from_secs(3), |event| {
+            match event {
+                Update::Capture {
+                    active,
+                    can_stop,
+                    status,
+                    ..
+                } if status == "Opening sources; awaiting first saved audio block" => {
+                    assert!(!active && can_stop);
+                    saw_opening = true;
+                }
+                Update::CaptureGeneration(Some(current)) => generation = Some(current),
+                Update::FixtureCaptureOpened(_) => opened = true,
+                _ => {}
+            }
+            saw_opening && generation.is_some() && opened
+        });
+        let generation = generation.unwrap();
+        promotion_entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("tick must block at the Ready promotion boundary");
+        ready.store(true, Ordering::Release);
+        let request = match action {
+            "stop" => Request::Stop,
+            "toggle" => Request::Toggle,
+            "cancel" => Request::CancelTake { generation },
+            _ => Request::DiscardActive {
+                generation,
+                key: DiscardKey::Escape,
+                at: Instant::now(),
+            },
+        };
+        session.tx.send(request).unwrap();
+        drop(promotion_release);
+        released
+            .recv_timeout(Duration::from_secs(3))
+            .expect("an action queued before Ready promotion must release the input");
+        let mut active = false;
+        let mut started_cue = false;
+        let mut tail = false;
+        let mut idle = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !idle {
+            let event = session
+                .events
+                .recv_timeout(Duration::from_millis(500))
+                .expect("workspace event");
+            match event {
+                Update::Capture { active: true, .. } => active = true,
+                Update::Capture { status, .. } if status == "Recording · finishing capture…" => {
+                    tail = true;
+                }
+                Update::FixtureCue(Kind::Started) => started_cue = true,
+                Update::Capture {
+                    active: false,
+                    can_stop: false,
+                    can_start: true,
+                    ..
+                } => idle = true,
+                _ => {}
+            }
+        }
+        assert!(opened, "{action}: exactly one opening take");
+        assert!(!active, "{action}: action before Ready promotion must never publish active capture");
+        assert!(!started_cue, "{action}: action before Ready promotion must not play the start cue");
+        assert!(!tail, "{action}: action before Ready promotion must not enter the 500 ms tail");
+        assert!(idle, "{action}: action before Ready promotion must clear the opening state");
+        drop(drain_tx);
+    }
+}
+
+#[test]
+fn opening_failure_publication_consumes_commands_queued_during_cleanup() {
+    use utterlane_desktop::settings::DiscardKey;
+
+    for queued in ["toggle", "notes"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        Settings {
+            microphone: Some(SYNTHETIC_ROUTE.into()),
+            discard_key: DiscardKey::Escape,
+            ..Default::default()
+        }
+        .save(root)
+        .unwrap();
+        fs::create_dir(root.join(".track-names.lock")).unwrap();
+        let session = Session::with_inputs(
+            root,
+            || Ok(vec![SYNTHETIC_ROUTE.into()]),
+            |_| panic!("unexpected clipboard"),
+        );
+        session.until(|e| matches!(e, Update::Ready));
+        let (publication_entered_tx, publication_entered) = mpsc::channel();
+        let (publication_release_tx, publication_release_rx) = mpsc::channel();
+        let publication_release = ReleaseOnDrop::new(publication_release_tx);
+        session
+            .tx
+            .send(Request::FixtureFailurePublicationGate(
+                publication_entered_tx,
+                publication_release_rx,
+            ))
+            .unwrap();
+        session.tx.send(Request::StartFrom(service::CaptureOrigin::Hud)).unwrap();
+        publication_entered
+            .recv_timeout(Duration::from_secs(3))
+            .expect("failed opening must reach the failure publication boundary");
+        session
+            .tx
+            .send(if queued == "toggle" { Request::Toggle } else { Request::Notes })
+            .unwrap();
+        drop(publication_release);
+        let mut openings = 0;
+        let mut setups = 0;
+        let mut idle = false;
+        let mut active = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !idle {
+            let event = session
+                .events
+                .recv_timeout(Duration::from_millis(500))
+                .expect("workspace event");
+            match event {
+                Update::Capture {
+                    active: is_active,
+                    can_stop: true,
+                    status,
+                    ..
+                } if status == "Opening sources; awaiting first saved audio block" => {
+                    assert!(!is_active);
+                    openings += 1;
+                }
+                Update::Capture { active: true, .. } => active = true,
+                Update::RecordingSetupRequired {
+                    setup: RecordingSetup::StorageUnavailable,
+                    ..
+                } => setups += 1,
+                Update::Capture {
+                    active: false,
+                    can_stop: false,
+                    can_start: true,
+                    ..
+                } => idle = true,
+                _ => {}
+            }
+        }
+        assert!(idle, "{queued}: failed opening must publish its idle failure state");
+        session.tx.send(Request::RefreshInputs).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut barrier = false;
+        while Instant::now() < deadline && !barrier {
+            let event = session
+                .events
+                .recv_timeout(Duration::from_millis(500))
+                .expect("workspace event");
+            match event {
+                Update::Capture {
+                    active: is_active,
+                    can_stop: true,
+                    status,
+                    ..
+                } if status == "Opening sources; awaiting first saved audio block" => {
+                    assert!(!is_active);
+                    openings += 1;
+                }
+                Update::Capture { active: true, .. } => active = true,
+                Update::RecordingSetupRequired {
+                    setup: RecordingSetup::StorageUnavailable,
+                    ..
+                } => setups += 1,
+                Update::Inputs(_) => barrier = true,
+                _ => {}
+            }
+        }
+        assert!(barrier);
+        assert!(!active, "{queued}: queued command must not activate the take");
+        assert_eq!(openings, 1, "{queued}: command queued before failure publication must not reopen");
+        assert_eq!(setups, 1, "{queued}: failure must be reported once");
+        session.tx.send(Request::Toggle).unwrap();
+        let (mut fresh_opening, mut fresh_idle) = (false, false);
+        session.until_timeout(Duration::from_secs(5), |event| {
+            match event {
+                Update::Capture {
+                    active: false,
+                    can_stop: true,
+                    status,
+                    ..
+                } if status == "Opening sources; awaiting first saved audio block" => {
+                    fresh_opening = true;
+                }
+                Update::Capture {
+                    active: false,
+                    can_stop: false,
+                    can_start: true,
+                    ..
+                } if fresh_opening => fresh_idle = true,
+                _ => {}
+            }
+            fresh_opening && fresh_idle
+        });
+        assert!(fresh_opening && fresh_idle, "{queued}: fresh Toggle after failure must start normally");
+    }
+}
+
+#[test]
 fn queued_toggle_and_notes_do_not_restart_after_opening_failure() {
     for queued in ["toggle", "notes"] {
         let dir = tempfile::tempdir().unwrap();

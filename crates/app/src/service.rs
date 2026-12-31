@@ -157,6 +157,10 @@ pub enum Request {
     #[cfg(test)]
     FixtureStartGate(Sender<()>, Receiver<()>),
     #[cfg(test)]
+    FixtureReadyPromotionGate(Sender<()>, Receiver<()>),
+    #[cfg(test)]
+    FixtureFailurePublicationGate(Sender<()>, Receiver<()>),
+    #[cfg(test)]
     FixtureFailNextRelease(String),
     ChooseOverlap {
         earlier: String,
@@ -1085,6 +1089,10 @@ pub(crate) fn run_with_platform(
         #[cfg(test)]
         fixture_start_gate: None,
         #[cfg(test)]
+        fixture_ready_promotion_gate: None,
+        #[cfg(test)]
+        fixture_failure_publication_gate: None,
+        #[cfg(test)]
         fixture_fail_next_release: None,
     };
     service.startup();
@@ -1113,33 +1121,14 @@ pub(crate) fn run_with_platform(
         // drain requests queued during the blocking open. A queued Stop, Toggle,
         // Cancel or Discard must close the opening take instead of activating it
         // and entering the active stop tail.
-        if service.capture.is_some() && !service.capture_ready {
-            let mut quit = false;
-            loop {
-                let request = {
-                    let Some(inbox) = &service.inbox else { break };
-                    match inbox.try_recv() {
-                        Ok(request) => request,
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                    }
-                };
-                if matches!(request, Request::Quit) {
-                    quit = true;
-                    break;
-                }
-                if let Err(e) = service.handle(request) {
-                    service.notice(e);
-                }
-                service.sync_update_readiness();
-                if service.capture.is_none() || service.capture_ready {
-                    break;
-                }
-            }
-            if quit {
-                break;
-            }
+        if service.capture.is_some() && !service.capture_ready
+            && service.drain_opening_inbox()
+        {
+            break;
         }
-        service.tick();
+        if !service.tick() {
+            break;
+        }
         service.sync_update_readiness();
     }
     stopped.store(true, Ordering::Relaxed);
@@ -1612,6 +1601,10 @@ struct Service {
     fixture_fail_next_start: Option<String>,
     #[cfg(test)]
     fixture_start_gate: Option<(Sender<()>, Receiver<()>)>,
+    #[cfg(test)]
+    fixture_ready_promotion_gate: Option<(Sender<()>, Receiver<()>)>,
+    #[cfg(test)]
+    fixture_failure_publication_gate: Option<(Sender<()>, Receiver<()>)>,
     #[cfg(test)]
     fixture_fail_next_release: Option<String>,
 }
@@ -2525,6 +2518,14 @@ impl Service {
 
     fn discard_capture_opening(&mut self) {
         if self.capture_opening.take().is_some() {
+            #[cfg(test)]
+            if let Some((entered, release)) = self.fixture_failure_publication_gate.take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            // Settle stop intents after all cleanup and immediately before publishing
+            // the failed idle state, so a command queued during cleanup cannot restart.
+            self.settle_queued_opening_failure_requests();
             self.publish_capture();
         }
     }
@@ -2545,8 +2546,9 @@ impl Service {
 
     /// Consume the stop-expressing global commands queued while the opening UI
     /// was visible, then defer every other queued command until after the
-    /// failure state is published. Draining before publication ensures a fresh
-    /// Toggle sent after failure is observed retains its normal Start meaning.
+    /// failure state is published. Draining immediately before publication
+    /// ensures a fresh Toggle sent after failure is observed retains its normal
+    /// Start meaning.
     fn settle_queued_opening_failure_requests(&mut self) {
         for request in self.take_queued_requests() {
             match request {
@@ -2554,6 +2556,31 @@ impl Service {
                 request => self.deferred_requests.push_back(request),
             }
         }
+    }
+
+    /// Absorb requests queued while an opening capture is still inactive.
+    /// Returns true when Quit must stop the service loop.
+    fn drain_opening_inbox(&mut self) -> bool {
+        loop {
+            let request = {
+                let Some(inbox) = &self.inbox else { break };
+                match inbox.try_recv() {
+                    Ok(request) => request,
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
+            };
+            if matches!(request, Request::Quit) {
+                return true;
+            }
+            if let Err(e) = self.handle(request) {
+                self.notice(e);
+            }
+            self.sync_update_readiness();
+            if self.capture.is_none() || self.capture_ready {
+                break;
+            }
+        }
+        false
     }
 
     fn publish_capture(&self) {
@@ -4878,7 +4905,7 @@ impl Service {
         }
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
         #[cfg(any(test, feature = "workspace-ui"))]
         {
             // Live speaker counters are cheap snapshots. Send only changes; the finishing view
@@ -4981,6 +5008,21 @@ impl Service {
             if let Some(view) = view {
                 self.delivery.caption(view, &self.ui);
             }
+        }
+        #[cfg(test)]
+        if self.capture.is_some() && !self.capture_ready
+            && let Some((entered, release)) = self.fixture_ready_promotion_gate.take()
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        // Maintenance above can block long enough for a stop command to arrive
+        // after the pre-tick drain. Recheck at the activation boundary so it
+        // still closes the opening take without publishing active or a tail.
+        if self.capture.is_some() && !self.capture_ready
+            && self.drain_opening_inbox()
+        {
+            return false;
         }
         if let Some((_id, take)) = &self.capture {
             match take.status() {
@@ -5356,6 +5398,7 @@ impl Service {
                 }
             }));
         }
+        true
     }
 
     /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
@@ -5747,7 +5790,6 @@ impl Service {
             ) {
                 Ok(handle) => handle,
                 Err(error) => {
-                    self.settle_queued_opening_failure_requests();
                     self.notice(error.to_string());
                     self.discard_capture_opening();
                     return Ok(());
@@ -5786,7 +5828,6 @@ impl Service {
                 let mut sink = match utterlane_desktop::recording::PcmSink::new(self.root(), &id) {
                     Ok(sink) => sink,
                     Err(error) => {
-                        self.settle_queued_opening_failure_requests();
                         self.discard_capture_opening();
                         return Err(error);
                     }
@@ -5884,7 +5925,6 @@ impl Service {
         let mut handle = match handle {
             Ok(handle) => handle,
             Err(e) => {
-                self.settle_queued_opening_failure_requests();
                 if planned
                     && recording::discover(self.root())
                         .is_ok_and(|takes| !takes.iter().any(|take| take.id == id))
@@ -6316,6 +6356,14 @@ impl Service {
                 self.fixture_start_gate = Some((entered, release));
             }
             #[cfg(test)]
+            Request::FixtureReadyPromotionGate(entered, release) => {
+                self.fixture_ready_promotion_gate = Some((entered, release));
+            }
+            #[cfg(test)]
+            Request::FixtureFailurePublicationGate(entered, release) => {
+                self.fixture_failure_publication_gate = Some((entered, release));
+            }
+            #[cfg(test)]
             Request::FixtureFailNextRelease(reason) => {
                 self.fixture_fail_next_release = Some(reason);
             }
@@ -6593,10 +6641,14 @@ impl Service {
             }
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::DiscardActive { generation, key, at } => {
+                // A double-press sent while the opening UI was visible can age past
+                // 500 ms behind a slow blocking open. Accept that opening confirmation
+                // regardless of its queue delay; an active take keeps the normal window.
+                let opening = self.capture.is_some() && !self.capture_ready;
                 if self.capture_generation == generation
                     && self.settings.discard_key == key
                     && key != utterlane_desktop::settings::DiscardKey::Off
-                    && at.elapsed() <= Duration::from_millis(500)
+                    && (opening || at.elapsed() <= Duration::from_millis(500))
                 {
                     self.stop_capture(false, true, None)?;
                 }

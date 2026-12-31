@@ -251,6 +251,8 @@ fn harness() -> Harness {
         ))),
         fixture_fail_next_start: None,
         fixture_start_gate: None,
+        fixture_ready_promotion_gate: None,
+        fixture_failure_publication_gate: None,
         fixture_fail_next_release: None,
     };
     Harness {
