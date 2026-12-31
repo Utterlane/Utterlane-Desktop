@@ -159,6 +159,8 @@ fn harness() -> Harness {
         workspace,
         ui: ui_tx,
         tx,
+        inbox: None,
+        deferred_requests: VecDeque::new(),
         settings: Settings::default(),
         writable: true,
         jobs: None,

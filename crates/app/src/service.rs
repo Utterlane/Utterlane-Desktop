@@ -25,7 +25,7 @@ use std::{
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -975,6 +975,8 @@ pub(crate) fn run_with_platform(
         workspace,
         ui,
         tx,
+        inbox: Some(inbox),
+        deferred_requests: VecDeque::new(),
         settings: Settings::default(),
         writable: false,
         jobs: None,
@@ -1088,9 +1090,14 @@ pub(crate) fn run_with_platform(
     service.startup();
     service.startup_complete = true;
     loop {
-        let request = match service.next_tick() {
-            Some(delay) => inbox.recv_timeout(delay),
-            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        let request = if let Some(request) = service.deferred_requests.pop_front() {
+            Ok(request)
+        } else {
+            let inbox = service.inbox.as_ref().expect("service loop inbox");
+            match service.next_tick() {
+                Some(delay) => inbox.recv_timeout(delay),
+                None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            }
         };
         match request {
             Ok(Request::Quit) | Err(RecvTimeoutError::Disconnected) => break,
@@ -1102,6 +1109,36 @@ pub(crate) fn run_with_platform(
             Err(RecvTimeoutError::Timeout) => {}
         }
         service.sync_update_readiness();
+        // Before tick can promote an opened capture whose first block is Ready,
+        // drain requests queued during the blocking open. A queued Stop, Toggle,
+        // Cancel or Discard must close the opening take instead of activating it
+        // and entering the active stop tail.
+        if service.capture.is_some() && !service.capture_ready {
+            let mut quit = false;
+            loop {
+                let request = {
+                    let Some(inbox) = &service.inbox else { break };
+                    match inbox.try_recv() {
+                        Ok(request) => request,
+                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                    }
+                };
+                if matches!(request, Request::Quit) {
+                    quit = true;
+                    break;
+                }
+                if let Err(e) = service.handle(request) {
+                    service.notice(e);
+                }
+                service.sync_update_readiness();
+                if service.capture.is_none() || service.capture_ready {
+                    break;
+                }
+            }
+            if quit {
+                break;
+            }
+        }
         service.tick();
         service.sync_update_readiness();
     }
@@ -1468,6 +1505,12 @@ struct Service {
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
+    /// Request channel owned by the service loop so the blocking open path can
+    /// inspect commands queued while it ran before publishing a failure state.
+    inbox: Option<Receiver<Request>>,
+    /// Commands received during an opening that must run after that opening's
+    /// state has been finalized, preserving their original order.
+    deferred_requests: VecDeque<Request>,
     settings: Settings,
     writable: bool,
     jobs: Option<JobStore>,
@@ -2483,6 +2526,33 @@ impl Service {
     fn discard_capture_opening(&mut self) {
         if self.capture_opening.take().is_some() {
             self.publish_capture();
+        }
+    }
+
+    fn take_queued_requests(&self) -> Vec<Request> {
+        let Some(inbox) = &self.inbox else {
+            return Vec::new();
+        };
+        let mut requests = Vec::new();
+        loop {
+            match inbox.try_recv() {
+                Ok(request) => requests.push(request),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        requests
+    }
+
+    /// Consume the stop-expressing global commands queued while the opening UI
+    /// was visible, then defer every other queued command until after the
+    /// failure state is published. Draining before publication ensures a fresh
+    /// Toggle sent after failure is observed retains its normal Start meaning.
+    fn settle_queued_opening_failure_requests(&mut self) {
+        for request in self.take_queued_requests() {
+            match request {
+                Request::Toggle | Request::Notes => {}
+                request => self.deferred_requests.push_back(request),
+            }
         }
     }
 
@@ -5677,6 +5747,7 @@ impl Service {
             ) {
                 Ok(handle) => handle,
                 Err(error) => {
+                    self.settle_queued_opening_failure_requests();
                     self.notice(error.to_string());
                     self.discard_capture_opening();
                     return Ok(());
@@ -5715,6 +5786,7 @@ impl Service {
                 let mut sink = match utterlane_desktop::recording::PcmSink::new(self.root(), &id) {
                     Ok(sink) => sink,
                     Err(error) => {
+                        self.settle_queued_opening_failure_requests();
                         self.discard_capture_opening();
                         return Err(error);
                     }
@@ -5812,6 +5884,7 @@ impl Service {
         let mut handle = match handle {
             Ok(handle) => handle,
             Err(e) => {
+                self.settle_queued_opening_failure_requests();
                 if planned
                     && recording::discover(self.root())
                         .is_ok_and(|takes| !takes.iter().any(|take| take.id == id))
