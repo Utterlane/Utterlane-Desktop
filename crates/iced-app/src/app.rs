@@ -245,6 +245,71 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn capture_opening_shows_status_and_stop_on_home_and_hud_without_active_recording_chrome() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (mut app, _) = App::boot(&launch::Options {
+            root: Some(file.path().to_owned()), tray: false, shortcuts: false, startup: false, help: false,
+        });
+        app.hud = Some(iced::window::Id::unique());
+        app.levels = vec![100; 64];
+        let opening = "Opening sources; awaiting first saved audio block";
+        let _ = app.service_event(Update::CaptureGeneration(Some(11)));
+        let _ = app.service_event(Update::Capture {
+            mode: "Dictation".into(),
+            active: false,
+            can_stop: true,
+            can_start: false,
+            ready_to_capture: false,
+            can_edit_notes: false,
+            status: opening.into(),
+        });
+        for dark in [false, true] {
+            app.system_dark = dark;
+            let home = surfaces::surface_words(workspace::page(&app.workspace, dark).map(Message::Workspace));
+            assert!(home.iter().any(|text| text == opening), "Home status missing: {home:?}");
+            assert!(home.iter().any(|text| text == "Stop recording"), "Home Stop missing: {home:?}");
+            assert!(!home.iter().any(|text| text == "Listening…"), "Home claimed listening: {home:?}");
+            let hud = surfaces::surface_words(hud::view(&app));
+            assert!(hud.iter().any(|text| text == opening), "HUD status missing: {hud:?}");
+            assert!(
+                !hud.iter().any(|text| text == "Recording" || text.starts_with("Recording ·")),
+                "HUD claimed recording before input: {hud:?}"
+            );
+        }
+        assert!(app.hud_has_output(), "the opening status must be visible in the HUD output area");
+        assert!(app.workspace.can_stop && !app.workspace.active);
+        assert!(app.recording_started.is_none());
+        assert!(app.recording_elapsed().is_none());
+        assert!(app.hud_caption().is_none());
+        let _ = app.service_event(Update::Capture {
+            mode: "Dictation".into(),
+            active: true,
+            can_stop: true,
+            can_start: false,
+            ready_to_capture: false,
+            can_edit_notes: false,
+            status: "Recording · selected sources: Fixture mic".into(),
+        });
+        assert!(app.recording_started.is_some());
+        assert!(app.workspace.active);
+        let _ = app.service_event(Update::Capture {
+            mode: "Dictation".into(),
+            active: false,
+            can_stop: false,
+            can_start: true,
+            ready_to_capture: true,
+            can_edit_notes: true,
+            status: "Ready to start · Fixture mic".into(),
+        });
+        assert!(app.recording_started.is_none());
+        assert!(app.recording_elapsed().is_none());
+        let home = surfaces::surface_words(workspace::page(&app.workspace, false).map(Message::Workspace));
+        assert!(!home.iter().any(|text| text == opening), "closed opening state stuck on Home: {home:?}");
+        let hud = surfaces::surface_words(hud::view(&app));
+        assert!(!hud.iter().any(|text| text == opening), "closed opening state stuck in the HUD: {hud:?}");
+    }
+
+    #[test]
     fn degraded_capture_keeps_stop_and_shows_nonmodal_status_in_both_themes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let (mut app, _) = App::boot(&launch::Options {

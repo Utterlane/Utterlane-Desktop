@@ -375,10 +375,17 @@ impl App {
             .map_or_else(|| self.prefs.hud_scale(), |f| f.scale)
     }
 
+    pub(super) fn hud_opening_status(&self) -> Option<&str> {
+        (self.workspace.can_stop && !self.workspace.active)
+            .then_some(self.workspace.capture_status.as_str())
+            .filter(|status| !status.is_empty())
+    }
+
     pub(super) fn hud_has_output(&self) -> bool {
         self.workspace.discard_warning.is_some()
             || self.hud_finishing.visible(self.workspace.can_stop).and_then(|take| take.reason()).is_some()
             || self.hud_caption().is_some()
+            || self.hud_opening_status().is_some()
             || (self.workspace.active && !self.caption_status.is_empty())
             || (self.workspace.active && self.speaker_caption.is_some())
             || self.warning.is_some()

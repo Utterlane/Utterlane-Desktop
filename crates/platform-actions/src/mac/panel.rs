@@ -635,16 +635,16 @@ impl Panel {
             for (button, (action, ..)) in self.buttons.iter().zip(BUTTONS) {
                 button.setEnabled(capture.allows(action));
             }
-            self.buttons[0].setHidden(capture == HudCaptureState::Recording);
-            self.buttons[1].setHidden(capture != HudCaptureState::Recording);
-            self.buttons[3].setHidden(capture != HudCaptureState::Recording);
+            self.buttons[0].setHidden(capture.has_take());
+            self.buttons[1].setHidden(!capture.has_take());
+            self.buttons[3].setHidden(!capture.has_take());
             self.mode_button
                 .setEnabled(capture != HudCaptureState::Unavailable);
             self.meter_view
-                .setHidden(capture != HudCaptureState::Recording);
+                .setHidden(!capture.is_recording());
         }
         let mode_name = self.modes.get(mode).copied().unwrap_or("Dictation");
-        let capturing = capture == HudCaptureState::Recording;
+        let capturing = capture.has_take();
         for (index, item) in self.mode_items.iter().enumerate() {
             if let Some(target) = self.modes.get(index) {
                 let blocked =
@@ -673,11 +673,11 @@ impl Panel {
             self.meter_view.theme(dark);
             self.surface.setNeedsDisplay(true);
         }
-        let tint = Some((capture == HudCaptureState::Recording, dark));
+        let tint = Some((capture.is_recording(), dark));
         if self.capture_tint.replace(tint) != tint {
             unsafe {
                 utterlane_hud_capture_tint(&self.buttons[0], false, dark);
-                utterlane_hud_capture_tint(&self.buttons[1], capture == HudCaptureState::Recording, dark);
+                utterlane_hud_capture_tint(&self.buttons[1], capture.is_recording(), dark);
             }
         }
         self.cancel_armed.set(cancel_armed);
@@ -743,7 +743,7 @@ impl Panel {
         drop(texts);
         if self.meter.borrow_mut().observe(
             capture_generation,
-            capture == HudCaptureState::Recording,
+            capture.is_recording(),
             meter,
             now,
         ) {
@@ -875,7 +875,7 @@ impl Panel {
             motion.linger = linger;
             let expanded = !self.collapse.get()
                 || self.busy.get()
-                || self.capture.get() == HudCaptureState::Recording
+                || self.capture.get().has_take()
                 || self.keyboard.get() != Keyboard::Off
                 || motion.menu_open
                 || motion.hover_open
@@ -898,7 +898,7 @@ impl Panel {
         }
         let onscreen = unsafe { utterlane_hud_on_screen(&self.window) };
         let expanded_enough = self.painted.get().is_some_and(|painted| painted > 0.);
-        let wave = expanded_enough && self.capture.get() == HudCaptureState::Recording;
+        let wave = expanded_enough && self.capture.get().is_recording();
         let stripes = expanded_enough && self.progress.moving();
         if frame_tick {
             // Paint the final settled sample too, when the reserve has just run out.

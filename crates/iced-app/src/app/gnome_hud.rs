@@ -233,7 +233,9 @@ impl App {
             Capture::Unavailable => "Recording unavailable",
             Capture::Idle if !self.workspace.ready_to_capture => "Recording setup required",
             Capture::Idle => "Ready",
-            Capture::Starting => "Opening audio input…",
+            Capture::Starting => platform_actions::gnome_hud::opening_status(
+                &self.workspace.capture_status,
+            ),
             Capture::Recording => live_recognition.unwrap_or("Recording"),
             Capture::StopTail if recognition == "Transcription unavailable" => "Finishing capture · transcription unavailable",
             Capture::StopTail => "Recording · finishing capture…",
@@ -689,6 +691,36 @@ mod tests {
         assert!(idle.epoch > tail.epoch);
         assert!(idle.caption.is_none() && idle.take.is_none());
         assert!(idle.warning.is_none());
+    }
+
+    #[test]
+    fn opening_snapshot_preserves_the_real_service_status_and_has_no_active_meter() {
+        let mut app = app();
+        app.gnome_hud.capture(14, false, true, false, false);
+        app.workspace.can_stop = true;
+        app.workspace.active = false;
+        app.capture_generation = Some(14);
+        app.levels = vec![90; 32];
+        for (mode, status) in [
+            ("Dictation", "Opening sources; awaiting first saved audio block"),
+            (
+                "Lecture",
+                "Opening Lecture sources · no audio or captions retained",
+            ),
+        ] {
+            app.workspace.mode = mode.into();
+            app.workspace.capture_status = status.into();
+            let (snapshot, meter) = app.gnome_snapshot();
+            assert_eq!(snapshot.capture, Capture::Starting);
+            assert_eq!(snapshot.status, status);
+            assert_eq!(snapshot.elapsed, 0);
+            assert_eq!(snapshot.take, Some(14));
+            assert!(meter.levels.is_empty());
+        }
+        app.workspace.capture_status = "/private/route".into();
+        let (snapshot, _) = app.gnome_snapshot();
+        assert_eq!(snapshot.status, "Opening audio input…");
+        assert!(!snapshot.status.contains("/private"));
     }
 
     #[test]

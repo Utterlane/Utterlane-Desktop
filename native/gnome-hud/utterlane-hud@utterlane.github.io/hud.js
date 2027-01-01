@@ -17,6 +17,7 @@ const arrows = new Map([
 const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 const clock = () => GLib.get_monotonic_time() / 1000;
 const live = state => ['recording', 'stop_tail'].includes(state.capture);
+const hasTake = state => ['starting', 'recording', 'stop_tail'].includes(state.capture);
 const within = (box, x, y) => x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h;
 
 // St emits the same clicked button number for pointer and keyboard activation. Its
@@ -335,18 +336,22 @@ export class Hud {
         }
         if (state !== old) {
             const recording = live(state);
+            const stopAvailable = hasTake(state);
             const finishing = state.progressKind !== 'unavailable';
             const elapsed = state.elapsed < 60 ? `${state.elapsed}s` :
                 `${Math.floor(state.elapsed / 60)}min ${state.elapsed % 60}s`;
-            this.cancelActive = ['starting', 'recording', 'stop_tail'].includes(state.capture);
-            this.capturing = this.cancelActive;
-            this.record.set_label(recording ? '■' : '●');
-            this.record.accessible_name = recording ? 'Stop recording' : 'Start recording';
-            this.record.tooltip_text = this.record.accessible_name;
+            const actionName = stopAvailable ? 'Stop recording' : 'Start recording';
+            this.cancelActive = stopAvailable;
+            this.capturing = stopAvailable;
+            this.record.set_label(stopAvailable ? '■' : '●');
+            this.record.accessible_name = actionName;
+            this.record.tooltip_text = actionName;
+            this.dot.accessible_name = actionName;
+            // Opening exposes Stop without claiming the active recording palette/timer.
             this.record.style_class = recording
                 ? 'utterlane-button utterlane-record utterlane-recording'
                 : 'utterlane-button utterlane-record';
-            this.record.reactive = recording || state.capture === 'idle';
+            this.record.reactive = stopAvailable || state.capture === 'idle';
             const percent = state.fraction === undefined ? '' :
                 `${state.fraction === 1 ? 100 : Math.min(99, Math.round(100 * state.fraction))}%`;
             this.status.set_text(finishing ? (state.progressTitle ?? 'Transcribing') :
@@ -602,7 +607,7 @@ export class Hud {
 
     recordAction(epoch) {
         if (this.state)
-            this.send(live(this.state) ? 'Stop' : 'Record', {}, epoch);
+            this.send(hasTake(this.state) ? 'Stop' : 'Record', {}, epoch);
     }
 
     cancelHoverTimer() {
@@ -661,7 +666,7 @@ export class Hud {
         const [w, h] = hit.get_transformed_size();
         this.press = {
             target, touch, device: event.get_source_device(), sequence: touch ? event.get_event_sequence() : null,
-            x, y, since: clock(), epoch: this.state.epoch, opcode: live(this.state) ? 'Stop' : 'Record',
+            x, y, since: clock(), epoch: this.state.epoch, opcode: hasTake(this.state) ? 'Stop' : 'Record',
             start: {...this.box}, content: this.outputHeight, hit: {x: left, y: top, w, h},
             moved: false, held: target !== 'dot',
         };
@@ -696,7 +701,7 @@ export class Hud {
             this.cancelPress();
             if (t !== Clutter.EventType.TOUCH_CANCEL) {
                 if (press.target === 'dot' && dotRelease(elapsed, inside, press.moved))
-                    this.send('Record', {}, press.epoch);
+                    this.send(press.opcode, {}, press.epoch);
                 else if (press.target === 'record' && inside && !press.moved)
                     this.send(press.opcode, {}, press.epoch);
             }

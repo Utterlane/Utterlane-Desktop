@@ -850,6 +850,56 @@ fn cancel_recording_arming_and_live_mode_commands_are_guarded_by_the_snapshot() 
 
 
 #[test]
+fn opening_capture_accepts_stop_and_preserves_the_real_service_status() {
+    let now = Instant::now();
+    let mut model = Endpoint::new("instance".into());
+    let bus = FakeBus::default();
+    model.update(state());
+    open(&mut model, &bus, ":1.42", "token", 1, now).unwrap();
+    assert!(model.read(":1.42", "token", 0, 0, now).is_some());
+    for (index, (epoch, status)) in [
+        (1, "Opening sources; awaiting first saved audio block"),
+        (2, "Opening Lecture sources · no audio or captions retained"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(opening_status(status), status);
+        model.update(Snapshot {
+            epoch,
+            capture: Capture::Starting,
+            status: status.into(),
+            ..state()
+        });
+        assert_eq!(model.state.status, status);
+        assert!(wire::snapshot(&model.state).contains("'capture': <'starting'>"));
+        assert!(wire::snapshot(&model.state).contains(status));
+        let base = u64::from(index as u32) * 3 + 1;
+        assert_eq!(
+            model.command(":1.42", "token", base, epoch, Command::Record, now),
+            Some(Receipt::Unavailable)
+        );
+        assert_eq!(
+            model.command(":1.42", "token", base + 1, epoch, Command::Stop, now),
+            Some(Receipt::Dispatch)
+        );
+        assert_eq!(
+            model.command(
+                ":1.42",
+                "token",
+                base + 2,
+                epoch,
+                Command::CancelRecording,
+                now
+            ),
+            Some(Receipt::Dispatch)
+        );
+    }
+    assert_eq!(opening_status("/private/route"), "Opening audio input…");
+    assert_eq!(opening_status(""), "Opening audio input…");
+}
+
+#[test]
 fn progress_style_defaults_to_barber_pole_and_serializes_simplified() {
     use crate::ProgressBarStyle;
     let mut snapshot = state();

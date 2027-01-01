@@ -159,6 +159,8 @@ fn harness() -> Harness {
         workspace,
         ui: ui_tx,
         tx,
+        inbox: None,
+        deferred_requests: VecDeque::new(),
         settings: Settings::default(),
         writable: true,
         jobs: None,
@@ -185,6 +187,8 @@ fn harness() -> Harness {
         meter: RecordingAwareness::default(),
         hourly_reminders: true,
         capture: None,
+        capture_opening: None,
+        capture_opening_started_at: None,
         interrupted_captures: BTreeMap::new(),
         interruption_recovery_ids: BTreeSet::new(),
         capture_error_cues: VecDeque::new(),
@@ -247,6 +251,10 @@ fn harness() -> Harness {
             std::env::consts::EXE_SUFFIX
         ))),
         fixture_fail_next_start: None,
+        fixture_start_gate: None,
+        fixture_ready_promotion_gate: None,
+        fixture_failure_publication_gate: None,
+        fixture_fail_next_release: None,
     };
     Harness {
         _dir: dir,

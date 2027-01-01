@@ -25,7 +25,7 @@ use std::{
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -154,6 +154,14 @@ pub enum Request {
     FixtureStoppedArchives(String, Vec<retention::compressed::PendingTrack>),
     #[cfg(test)]
     FixtureFailNextStart(String),
+    #[cfg(test)]
+    FixtureStartGate(Sender<()>, Receiver<()>),
+    #[cfg(test)]
+    FixtureReadyPromotionGate(Sender<()>, Receiver<()>),
+    #[cfg(test)]
+    FixtureFailurePublicationGate(Sender<()>, Receiver<()>),
+    #[cfg(test)]
+    FixtureFailNextRelease(String),
     ChooseOverlap {
         earlier: String,
         later: String,
@@ -971,6 +979,8 @@ pub(crate) fn run_with_platform(
         workspace,
         ui,
         tx,
+        inbox: Some(inbox),
+        deferred_requests: VecDeque::new(),
         settings: Settings::default(),
         writable: false,
         jobs: None,
@@ -1002,6 +1012,8 @@ pub(crate) fn run_with_platform(
         meter: RecordingAwareness::default(),
         hourly_reminders: true,
         capture: None,
+        capture_opening: None,
+        capture_opening_started_at: None,
         interrupted_captures: BTreeMap::new(),
         interruption_recovery_ids: BTreeSet::new(),
         #[cfg(any(test, feature = "workspace-ui"))]
@@ -1075,13 +1087,26 @@ pub(crate) fn run_with_platform(
         bundled_package_executable: None,
         #[cfg(test)]
         fixture_fail_next_start: None,
+        #[cfg(test)]
+        fixture_start_gate: None,
+        #[cfg(test)]
+        fixture_ready_promotion_gate: None,
+        #[cfg(test)]
+        fixture_failure_publication_gate: None,
+        #[cfg(test)]
+        fixture_fail_next_release: None,
     };
     service.startup();
     service.startup_complete = true;
     loop {
-        let request = match service.next_tick() {
-            Some(delay) => inbox.recv_timeout(delay),
-            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        let request = if let Some(request) = service.deferred_requests.pop_front() {
+            Ok(request)
+        } else {
+            let inbox = service.inbox.as_ref().expect("service loop inbox");
+            match service.next_tick() {
+                Some(delay) => inbox.recv_timeout(delay),
+                None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            }
         };
         match request {
             Ok(Request::Quit) | Err(RecvTimeoutError::Disconnected) => break,
@@ -1093,7 +1118,18 @@ pub(crate) fn run_with_platform(
             Err(RecvTimeoutError::Timeout) => {}
         }
         service.sync_update_readiness();
-        service.tick();
+        // Before tick can promote an opened capture whose first block is Ready,
+        // drain requests queued during the blocking open. A queued Stop, Toggle,
+        // Cancel or Discard must close the opening take instead of activating it
+        // and entering the active stop tail.
+        if service.capture.is_some() && !service.capture_ready
+            && service.drain_opening_inbox()
+        {
+            break;
+        }
+        if !service.tick() {
+            break;
+        }
         service.sync_update_readiness();
     }
     stopped.store(true, Ordering::Relaxed);
@@ -1459,6 +1495,12 @@ struct Service {
     workspace: AppData,
     ui: Sender<Update>,
     tx: Sender<Request>,
+    /// Request channel owned by the service loop so the blocking open path can
+    /// inspect commands queued while it ran before publishing a failure state.
+    inbox: Option<Receiver<Request>>,
+    /// Commands received during an opening that must run after that opening's
+    /// state has been finalized, preserving their original order.
+    deferred_requests: VecDeque<Request>,
     settings: Settings,
     writable: bool,
     jobs: Option<JobStore>,
@@ -1494,6 +1536,13 @@ struct Service {
     meter: RecordingAwareness,
     hourly_reminders: bool,
     capture: Option<(String, Capture)>,
+    /// Set only while the blocking preparation, device open and release registration run.
+    /// Opening is visible with Stop reachable before any capture handle exists, then either
+    /// installs the handle or clears back to the previous state on failure.
+    capture_opening: Option<OpeningCapture>,
+    /// When the displayed opening began; kept through install until first PCM,
+    /// release, or failure so delayed discard presses can be validated.
+    capture_opening_started_at: Option<Instant>,
     stop_tail: Option<StopTail>,
     capture_ready: bool,
     #[cfg(test)]
@@ -1554,6 +1603,14 @@ struct Service {
     bundled_package_executable: Option<PathBuf>,
     #[cfg(test)]
     fixture_fail_next_start: Option<String>,
+    #[cfg(test)]
+    fixture_start_gate: Option<(Sender<()>, Receiver<()>)>,
+    #[cfg(test)]
+    fixture_ready_promotion_gate: Option<(Sender<()>, Receiver<()>)>,
+    #[cfg(test)]
+    fixture_failure_publication_gate: Option<(Sender<()>, Receiver<()>)>,
+    #[cfg(test)]
+    fixture_fail_next_release: Option<String>,
 }
 
 struct ImportSelection {
@@ -1568,6 +1625,12 @@ enum Capture {
     Lecture(TransientLecture),
     #[cfg(test)]
     Fixture(FixtureCapture),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpeningCapture {
+    Durable,
+    CaptionsOnly,
 }
 
 #[cfg(test)]
@@ -2415,6 +2478,7 @@ impl Service {
         self.finalizing < 4
             && !self.device_release_failed
             && self.capture.is_none()
+            && self.capture_opening.is_none()
             && !self.releasing_input
     }
     fn capture_storage_authorized(&self) -> bool {
@@ -2437,7 +2501,98 @@ impl Service {
             Some(_) => None,
         }
     }
+    fn begin_capture_opening(&mut self, kind: OpeningCapture) {
+        debug_assert!(self.capture.is_none());
+        debug_assert!(self.capture_opening.is_none());
+        // Publish the generation before blocking preparation so Stop and Cancel
+        // target the same take once it exists and stale confirmations cannot leak.
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.capture_opening = Some(kind);
+        self.capture_opening_started_at = Some(Instant::now());
+        self.publish_capture();
+    }
+
+    fn install_capture(&mut self, id: String, capture: Capture) {
+        debug_assert!(self.capture_opening.is_some());
+        // The opening publication already carries the same inactive opening
+        // status, Stop availability and generation; only the first accepted
+        // block changes the published state to active.
+        self.capture_opening = None;
+        self.capture = Some((id, capture));
+    }
+
+    fn discard_capture_opening(&mut self) {
+        if self.capture_opening.take().is_some() {
+            self.capture_opening_started_at = None;
+            #[cfg(test)]
+            if let Some((entered, release)) = self.fixture_failure_publication_gate.take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            // Settle stop intents after all cleanup and immediately before publishing
+            // the failed idle state, so a command queued during cleanup cannot restart.
+            self.settle_queued_opening_failure_requests();
+            self.publish_capture();
+        }
+    }
+
+    fn take_queued_requests(&self) -> Vec<Request> {
+        let Some(inbox) = &self.inbox else {
+            return Vec::new();
+        };
+        let mut requests = Vec::new();
+        loop {
+            match inbox.try_recv() {
+                Ok(request) => requests.push(request),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        requests
+    }
+
+    /// Consume the stop-expressing global commands queued while the opening UI
+    /// was visible, then defer every other queued command until after the
+    /// failure state is published. Draining immediately before publication
+    /// ensures a fresh Toggle sent after failure is observed retains its normal
+    /// Start meaning.
+    fn settle_queued_opening_failure_requests(&mut self) {
+        for request in self.take_queued_requests() {
+            match request {
+                Request::Toggle | Request::Notes => {}
+                request => self.deferred_requests.push_back(request),
+            }
+        }
+    }
+
+    /// Absorb requests queued while an opening capture is still inactive.
+    /// Returns true when Quit must stop the service loop.
+    fn drain_opening_inbox(&mut self) -> bool {
+        loop {
+            let request = {
+                let Some(inbox) = &self.inbox else { break };
+                match inbox.try_recv() {
+                    Ok(request) => request,
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
+            };
+            if matches!(request, Request::Quit) {
+                return true;
+            }
+            if let Err(e) = self.handle(request) {
+                self.notice(e);
+            }
+            self.sync_update_readiness();
+            if self.capture.is_none() || self.capture_ready {
+                break;
+            }
+        }
+        false
+    }
+
     fn publish_capture(&self) {
+        let opening = self.capture_opening.is_some();
+        let lecture_capture = self.capture_opening == Some(OpeningCapture::CaptionsOnly)
+            || matches!(&self.capture, Some((_, Capture::Lecture(_))));
         let (status, _ready_to_capture) = if self.device_release_failed {
             ("Native input release is unconfirmed. Restart before recording again.".into(), false)
         } else if self.releasing_input {
@@ -2446,37 +2601,40 @@ impl Service {
             ("Recording · finishing capture…".into(), false)
         } else if self.finalizing >= 4 {
             ("Finishing four previous takes. Start will be available when one finishes.".into(), false)
-        } else if matches!(&self.capture, Some((_, Capture::Lecture(_)))) {
+        } else if lecture_capture {
             let status = if self.capture_ready {
                 "Live Lecture · no audio or captions retained"
             } else {
                 "Opening Lecture sources · no audio or captions retained"
             };
             (status.into(), false)
+        } else if opening {
+            ("Opening sources; awaiting first saved audio block".into(), false)
         } else if self.capture.is_none() && !self.capture_storage_authorized() {
             ("Capture unavailable: this recorder requires explicit local storage".into(), false)
         } else {
             self.route_status()
         };
         let can_start = self.can_start();
+        let stop_available = self.capture.is_some() || opening;
         self.send(Update::Capture {
-            can_edit_notes: self.writable && self.capture.is_none(),
+            can_edit_notes: self.writable && self.capture.is_none() && !opening,
             mode: self.mode.clone(),
             active: self.capture_ready,
             #[cfg(any(test, feature = "workspace-ui"))]
-            can_stop: self.capture.is_some(),
+            can_stop: stop_available,
             can_start,
             #[cfg(any(test, feature = "workspace-ui"))]
             ready_to_capture: _ready_to_capture,
             status,
         });
         #[cfg(any(test, feature = "workspace-ui"))]
-        self.send(Update::CaptureGeneration(self.capture.is_some().then_some(self.capture_generation)));
+        self.send(Update::CaptureGeneration(stop_available.then_some(self.capture_generation)));
         #[cfg(all(target_os = "linux", feature = "workspace-ui"))]
         self.send(Update::GnomeHudCapture {
             generation: self.capture_generation,
             active: self.capture_ready,
-            has_take: self.capture.is_some(),
+            has_take: stop_available,
             can_start,
             stop_tail: self.stop_tail.is_some(),
         });
@@ -4439,6 +4597,7 @@ impl Service {
     fn stop_capture(&mut self, transcribe: bool, discard: bool, fault: Option<CaptureFailure>) -> io::Result<()> {
         #[cfg(any(test, feature = "workspace-ui"))]
         let requested_stop = self.stop_tail.is_some();
+        self.capture_opening_started_at = None;
         self.stop_tail = None;
         let Some((id, handle)) = self.capture.take() else {
             return Ok(());
@@ -4753,7 +4912,7 @@ impl Service {
         }
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
         #[cfg(any(test, feature = "workspace-ui"))]
         {
             // Live speaker counters are cheap snapshots. Send only changes; the finishing view
@@ -4857,10 +5016,26 @@ impl Service {
                 self.delivery.caption(view, &self.ui);
             }
         }
+        #[cfg(test)]
+        if self.capture.is_some() && !self.capture_ready
+            && let Some((entered, release)) = self.fixture_ready_promotion_gate.take()
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        // Maintenance above can block long enough for a stop command to arrive
+        // after the pre-tick drain. Recheck at the activation boundary so it
+        // still closes the opening take without publishing active or a tail.
+        if self.capture.is_some() && !self.capture_ready
+            && self.drain_opening_inbox()
+        {
+            return false;
+        }
         if let Some((_id, take)) = &self.capture {
             match take.status() {
                 InputStatus::Ready if !self.capture_ready => {
                     self.capture_ready = true;
+                    self.capture_opening_started_at = None;
                     #[cfg(any(test, feature = "workspace-ui"))]
                     if !_id.is_empty() {
                         self.send(Update::DiagnosticTake(format!("take-{_id}")));
@@ -5231,6 +5406,7 @@ impl Service {
                 }
             }));
         }
+        true
     }
 
     /// While active, workers expose short snapshots rather than posting every audio block. While idle, sleep until a request or maintenance deadline.
@@ -5572,7 +5748,7 @@ impl Service {
             tail.next.get_or_insert(origin);
             return Ok(());
         }
-        if self.capture.is_some() {
+        if self.capture.is_some() || self.capture_opening.is_some() {
             return Ok(());
         }
         if !self.can_start() {
@@ -5603,7 +5779,10 @@ impl Service {
             preferences.disable_transcription();
         }
         let transcribing = preferences.selection.is_some();
-        let model_for_speakers = self.speaker_model.as_ref().filter(|_| preferences.speaker_labels);
+        let model_for_speakers = self
+            .speaker_model
+            .clone()
+            .filter(|_| preferences.speaker_labels);
         if (transcribing || model_for_speakers.is_some()) && let Some(cancel) = &self.label_cancel {
             cancel.request();
         }
@@ -5612,6 +5791,7 @@ impl Service {
             .then(utterlane_audio_input::cue::PlaybackBlock::begin);
         if captions_only {
             // Deliberately choose this before creating any ID, journal, route receipt, notebook slot or job. Failure never falls back to saved recording.
+            self.begin_capture_opening(OpeningCapture::CaptionsOnly);
             let handle = match TransientLecture::start(
                 preferences.native_sources(),
                 preferences.selection.clone(),
@@ -5619,15 +5799,14 @@ impl Service {
                 Ok(handle) => handle,
                 Err(error) => {
                     self.notice(error.to_string());
+                    self.discard_capture_opening();
                     return Ok(());
                 }
             };
             self.delivery.started("", "Lecture", origin, self.settings.auto_copy, self.settings.auto_paste, &self.ui);
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
-            self.capture_generation = self.capture_generation.wrapping_add(1);
-            self.capture = Some((String::new(), Capture::Lecture(handle)));
-            self.publish_capture();
+            self.install_capture(String::new(), Capture::Lecture(handle));
             return Ok(());
         }
         let mode = self.mode.to_ascii_lowercase();
@@ -5637,6 +5816,14 @@ impl Service {
             .map_err(io::Error::other)?
             .as_nanos();
         let id = format!("{mode}-v2-{now}");
+        // Publish the opening state before note preparation, speaker startup,
+        // group/route preparation, native open and release registration can block.
+        self.begin_capture_opening(OpeningCapture::Durable);
+        #[cfg(test)]
+        if let Some((entered, release)) = self.fixture_start_gate.take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         #[cfg(test)]
         if let Some(mut capture) = self.fixture_routes.pop_front() {
             let id = match &capture {
@@ -5646,7 +5833,13 @@ impl Service {
             if let Capture::Fixture(fixture) = &mut capture
                 && fixture.sink_capture_id.is_some()
             {
-                let mut sink = utterlane_desktop::recording::PcmSink::new(self.root(), &id)?;
+                let mut sink = match utterlane_desktop::recording::PcmSink::new(self.root(), &id) {
+                    Ok(sink) => sink,
+                    Err(error) => {
+                        self.discard_capture_opening();
+                        return Err(error);
+                    }
+                };
                 if fixture.live_sink {
                     let selection = preferences.selection.clone().unwrap_or_else(|| EngineSelection {
                         executable: self.root().join("unused-engine"),
@@ -5661,7 +5854,7 @@ impl Service {
                 fixture.sink = Some(sink);
             }
             #[cfg(test)]
-            let fixture_speaker = model_for_speakers.cloned().map(|model| {
+            let fixture_speaker = model_for_speakers.clone().map(|model| {
                 let started = self.start_live_speaker_session(&id, model.clone());
                 (model, started.map(|(_capture, result)| result))
             });
@@ -5670,7 +5863,6 @@ impl Service {
             }
             self.active_preferences = Some(preferences);
             self.cue_playback_block = cue_playback_block;
-            self.capture_generation = self.capture_generation.wrapping_add(1);
             #[cfg(test)]
             if let Some((model, live)) = fixture_speaker {
                 self.job_speakers.insert(
@@ -5679,8 +5871,7 @@ impl Service {
                 );
             }
             self.send(Update::FixtureCaptureOpened(id.clone()));
-            self.capture = Some((id, capture));
-            self.publish_capture();
+            self.install_capture(id, capture);
             if !transcribing {
                 self.delivery.started_audio_only(&self.ui);
             }
@@ -5722,6 +5913,7 @@ impl Service {
         #[cfg(not(any(test, feature = "workspace-ui")))]
         let live_text = None;
         let (speaker_capture, mut speaker_result) = model_for_speakers
+            .as_ref()
             .and_then(|model| self.start_live_speaker_session(&id, model.clone()))
             .map_or((None, None), |(capture, result)| (Some(capture), Some(result)));
         let handle = MultiTrackTake::start_with_behavior(
@@ -5744,11 +5936,18 @@ impl Service {
                 if planned
                     && recording::discover(self.root())
                         .is_ok_and(|takes| !takes.iter().any(|take| take.id == id))
+                    && let Err(skip) = notes::skip(self.root(), &id).map_err(|skip| {
+                        problem(format!(
+                            "Microphone start failed: {e}. Could not release the notebook slot for {id}: {skip}"
+                        ))
+                    })
                 {
-                    notes::skip(self.root(), &id).map_err(|skip|problem(format!("Microphone start failed: {e}. Could not release the notebook slot for {id}: {skip}")))?;
+                    self.discard_capture_opening();
+                    return Err(skip);
                 }
                 self.notice(e);
                 self.require_recording_setup(RecordingSetup::StorageUnavailable, origin);
+                self.discard_capture_opening();
                 return Ok(());
             }
         };
@@ -5756,7 +5955,19 @@ impl Service {
             handle.bind_live_speaker_transcript(result);
         }
         let speaker_job_eligible = transcribing && model_for_speakers.is_some() && preferences.retention.text.is_some();
-        match release::register(self.root(),&handle,preferences.keep_audio_tracks,speaker_job_eligible) {
+        let registration = {
+            #[cfg(test)]
+            if let Some(reason) = self.fixture_fail_next_release.take() {
+                Err(io::Error::other(reason))
+            } else {
+                release::register(self.root(),&handle,preferences.keep_audio_tracks,speaker_job_eligible)
+            }
+            #[cfg(not(test))]
+            {
+                release::register(self.root(),&handle,preferences.keep_audio_tracks,speaker_job_eligible)
+            }
+        };
+        match registration {
             Ok(key) => { self.release_keys.insert(format!("take-{id}"),key); }
             Err(e) => self.notice(format!("Automatic journal release unavailable: {e}. Recording continues; use recovery to review the source.")),
         }
@@ -5810,9 +6021,7 @@ impl Service {
         }
         self.active_preferences = Some(preferences);
         self.cue_playback_block = cue_playback_block;
-        self.capture_generation = self.capture_generation.wrapping_add(1);
-        self.capture = Some((id, Capture::Durable(handle)));
-        self.publish_capture();
+        self.install_capture(id, Capture::Durable(handle));
         if !transcribing {
             self.delivery.started_audio_only(&self.ui);
         }
@@ -6151,6 +6360,22 @@ impl Service {
                 self.fixture_fail_next_start = Some(reason);
             }
             #[cfg(test)]
+            Request::FixtureStartGate(entered, release) => {
+                self.fixture_start_gate = Some((entered, release));
+            }
+            #[cfg(test)]
+            Request::FixtureReadyPromotionGate(entered, release) => {
+                self.fixture_ready_promotion_gate = Some((entered, release));
+            }
+            #[cfg(test)]
+            Request::FixtureFailurePublicationGate(entered, release) => {
+                self.fixture_failure_publication_gate = Some((entered, release));
+            }
+            #[cfg(test)]
+            Request::FixtureFailNextRelease(reason) => {
+                self.fixture_fail_next_release = Some(reason);
+            }
+            #[cfg(test)]
             Request::FixtureRoute(released, drain, gate) => {
                 self.fixture_routes.push_back(Capture::Fixture(FixtureCapture {
                     released, drain, release_gate: gate, ready: None, entered_finalization: None, route_statuses: None,
@@ -6424,10 +6649,18 @@ impl Service {
             }
             #[cfg(any(test, feature = "workspace-ui"))]
             Request::DiscardActive { generation, key, at } => {
+                // A double-press sent while the opening UI was visible can age past
+                // 500 ms behind a slow blocking open. Accept it when the press occurred
+                // after this opening began; stale presses from before the opening and
+                // active-take presses keep the normal 500 ms window.
+                let during_opening = self.capture.is_some() && !self.capture_ready
+                    && self
+                        .capture_opening_started_at
+                        .is_some_and(|started| at >= started);
                 if self.capture_generation == generation
                     && self.settings.discard_key == key
                     && key != utterlane_desktop::settings::DiscardKey::Off
-                    && at.elapsed() <= Duration::from_millis(500)
+                    && (during_opening || at.elapsed() <= Duration::from_millis(500))
                 {
                     self.stop_capture(false, true, None)?;
                 }
